@@ -1,4 +1,4 @@
-"""Database connections for Clearbuy: settings, the password, and both pools."""
+"""Database connections for Clearbuy: settings, the password, both pools, the tenant."""
 
 import os
 from dataclasses import dataclass
@@ -8,7 +8,7 @@ from psycopg import Connection
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import ConnectionPool
-from sqlalchemy import URL, create_engine, event
+from sqlalchemy import URL, create_engine, event, text
 from sqlalchemy.engine import Dialect, Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import ConnectionPoolEntry
@@ -77,6 +77,35 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, expire_on_commit=False)
 
 
+def set_tenant(session: Session, tenant_id: str) -> None:
+    """Set the tenant for the session's current transaction only.
+
+    Row-level security then shows and accepts only this tenant's rows until
+    the transaction ends (Chapter 17.5, CF-113 item 68).
+    """
+    # true = is_local: the setting ends with the transaction, like SET LOCAL.
+    session.execute(
+        text("SELECT set_config('app.tenant_id', :tenant, true)"),
+        {"tenant": tenant_id},
+    )
+
+
+def set_connection_tenant(connection: Connection[DictRow], tenant_id: str) -> None:
+    """Set the tenant for a whole checkpoint connection (CF-113 item 69).
+
+    LangGraph's connections use autocommit, so a transaction-only setting
+    would end after one statement. The pool's reset clears it on return.
+    """
+    # false = for the whole connection: only ever on a checkpoint connection.
+    connection.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant_id,))
+
+
+def _clear_tenant(connection: Connection[DictRow]) -> None:
+    # The checkpoint pool's reset, run on every return. Empty means no tenant
+    # (NULLIF in the policies); if this fails, the pool discards the connection.
+    connection.execute("SELECT set_config('app.tenant_id', '', false)")
+
+
 def _checkpoint_connect_kwargs() -> dict[str, Any]:
     """Return the per-connection settings for the checkpoint pool.
 
@@ -106,6 +135,8 @@ def create_checkpoint_pool(
         conninfo,
         connection_class=Connection[DictRow],
         kwargs=_checkpoint_connect_kwargs,
+        # Clears the tenant every time a connection comes back (item 69).
+        reset=_clear_tenant,
         min_size=1,
         max_size=4,
         open=False,

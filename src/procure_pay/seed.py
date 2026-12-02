@@ -9,7 +9,7 @@ import os
 import secrets
 import string
 
-from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from procure_pay import db
@@ -34,20 +34,25 @@ def seed(session: Session) -> dict[str, str]:
     """Add each seed tenant and its counter if missing; return name to tenant ID."""
     seeded: dict[str, str] = {}
     for name, first_number in SEED_TENANTS.items():
-        matches = session.scalars(select(Tenant).where(Tenant.name == name)).all()
+        # Under FORCE the owner sees no rows without a tenant (item 76), so the
+        # rerun check asks the narrow lookup function, which returns IDs only.
+        matches = session.scalars(
+            text("SELECT * FROM tasks.tenant_id_for_name(:name)"),
+            {"name": name},
+        ).all()
         if len(matches) > 1:
             raise SeedError(f"More than one tenant is named {name!r}")
-        if matches:
-            tenant = matches[0]
-        else:
-            tenant = Tenant(tenant_id=new_tenant_id(), name=name)
-            session.add(tenant)
+        tenant_id: str = matches[0] if matches else new_tenant_id()
+        # Badge on for this tenant before touching its rows.
+        db.set_tenant(session, tenant_id)
+        if not matches:
+            session.add(Tenant(tenant_id=tenant_id, name=name))
             session.flush()
-        if session.get(PurchaseCounter, tenant.tenant_id) is None:
-            session.add(
-                PurchaseCounter(tenant_id=tenant.tenant_id, next_number=first_number)
-            )
-        seeded[name] = tenant.tenant_id
+        if session.get(PurchaseCounter, tenant_id) is None:
+            session.add(PurchaseCounter(tenant_id=tenant_id, next_number=first_number))
+        # Write this tenant's rows now, before the badge changes to the next one.
+        session.flush()
+        seeded[name] = tenant_id
     session.commit()
     return seeded
 

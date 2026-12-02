@@ -1,19 +1,22 @@
 """A worker's claim on a task: take, renew, finish (L4, task state).
 
 A claim lasts 60 seconds and is renewed every 20 while the worker works
-(AD-090). Times come from the database's clock, never the worker's.
+(AD-090). Times come from the database's clock, never the worker's. The pick
+across tenants goes through tasks.pick_next_task (CF-113 items 67 and 75).
 """
 
 import os
 import socket
 from datetime import timedelta
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, text, update
 from sqlalchemy.orm import Session
 
+from procure_pay import db
 from procure_pay.models import Claim, Task
-from procure_pay.task_updates import COMPLETED, QUEUED, RUNNING, move_task
+from procure_pay.task_updates import COMPLETED, RUNNING, move_task
 
+# Must match the pick function's interval '60 seconds' (migration job 7).
 CLAIM_LENGTH = timedelta(seconds=60)
 RENEW_EVERY_SECONDS = 20
 
@@ -28,26 +31,28 @@ def worker_identity() -> str:
 
 
 def take_next_task(session: Session, worker_id: str) -> Task | None:
-    """Claim the oldest queued task and mark it running, in one transaction."""
-    query = (
-        select(Task)
-        .where(Task.status == QUEUED)
-        .order_by(Task.created_at, Task.task_id)
-        .limit(1)
-        .with_for_update(skip_locked=True)
-    )
-    task = session.scalars(query).first()
-    if task is None:
+    """Claim the oldest queued task of any tenant and mark it running, in one go.
+
+    Raises:
+        LookupError: the picked task could not be read under its own tenant.
+    """
+    # The narrow function picks and claims across tenants; it returns the
+    # tenant ID and task ID only, and the row stays locked until the commit.
+    picked = session.execute(
+        text("SELECT tenant_id, task_id FROM tasks.pick_next_task(:worker)"),
+        {"worker": worker_id},
+    ).first()
+    if picked is None:
         session.rollback()
         return None
-    session.add(
-        Claim(
-            tenant_id=task.tenant_id,
-            task_id=task.task_id,
-            worker_id=worker_id,
-            expires_at=func.now() + CLAIM_LENGTH,
-        )
-    )
+    tenant_id: str = picked.tenant_id
+    task_id: str = picked.task_id
+    # Badge on in the same transaction: from here on only this tenant's rows.
+    db.set_tenant(session, tenant_id)
+    task = session.get(Task, (tenant_id, task_id))
+    if task is None:
+        session.rollback()
+        raise LookupError(f"picked {tenant_id}:{task_id} but cannot read it")
     move_task(session, task, RUNNING)
     session.commit()
     return task
@@ -59,6 +64,8 @@ def renew_claim(session: Session, tenant_id: str, task_id: str, worker_id: str) 
     Raises:
         ClaimLostError: the claim is gone, held by another worker, or ran out.
     """
+    # Each renewal is a new transaction, so the badge goes on again.
+    db.set_tenant(session, tenant_id)
     statement = (
         update(Claim)
         .where(
@@ -83,6 +90,8 @@ def finish_task(session: Session, task: Task, worker_id: str) -> None:
         StaleDataError: someone changed the task since it was read.
     """
     try:
+        # A new transaction after take_next_task's commit: badge on again.
+        db.set_tenant(session, task.tenant_id)
         statement = delete(Claim).where(
             Claim.tenant_id == task.tenant_id,
             Claim.task_id == task.task_id,

@@ -33,8 +33,8 @@ SCHEMA_CASES = [
     pytest.param(
         TASKS_ROLE,
         "SELECT count(*) FROM settings.tenants",
-        ALLOWED,
-        id="tasks-reads-tenants-exception",
+        DENIED,
+        id="tasks-reads-tenants",
     ),
     pytest.param(
         TASKS_ROLE,
@@ -87,9 +87,9 @@ SCHEMA_CASES = [
 ]
 
 OWN_SCHEMA = {TASKS_ROLE: "tasks", SETTINGS_ROLE: "settings"}
-# The only rights outside a role's own schema: M1-22 removes the tasks entries.
-TABLES_OUTSIDE = {TASKS_ROLE: [("settings", "tenants", "SELECT")], SETTINGS_ROLE: []}
-DOORS_OUTSIDE = {TASKS_ROLE: [("settings",)], SETTINGS_ROLE: []}
+# Since M1-18 (item 70) no role has rights outside its own schema.
+TABLES_OUTSIDE: dict[str, list[tuple[str, ...]]] = {TASKS_ROLE: [], SETTINGS_ROLE: []}
+DOORS_OUTSIDE: dict[str, list[tuple[str, ...]]] = {TASKS_ROLE: [], SETTINGS_ROLE: []}
 
 TABLE_RIGHTS_OUTSIDE = (
     "SELECT n.nspname, c.relname, a.privilege_type FROM pg_class c"
@@ -233,5 +233,5 @@ def test_setup_main_is_safe_to_rerun(capsys: pytest.CaptureFixture[str]) -> None
     setup_database.main()
     setup_database.main()
     printed = capsys.readouterr().out
-    assert printed.count("Role ready: ") == 8
+    assert printed.count("Role ready: ") == 10
     assert printed.count("Databases ready: ") == 2
