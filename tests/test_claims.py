@@ -1,7 +1,6 @@
 """Tests for taking, renewing and finishing a claim."""
 
-from collections.abc import Iterator
-from datetime import timedelta
+from collections.abc import Callable, Iterator
 
 import pytest
 from sqlalchemy import func, select, text
@@ -9,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from procure_pay import db
 from procure_pay.claims import (
+    CLAIM_LENGTH,
     ClaimLostError,
     finish_task,
     renew_claim,
@@ -18,14 +18,18 @@ from procure_pay.claims import (
 from procure_pay.models import Claim, Task
 from procure_pay.task_updates import COMPLETED, RUNNING
 
+type Badge = Callable[[Session, str], None]
+
 KEY = ("t-kabtest001", "CB-3105-T01")
 
 
 @pytest.fixture
-def other_session(migrated_database: str) -> Iterator[Session]:
+def other_session(migrated_database: str, badge: Badge) -> Iterator[Session]:
     engine = db.create_app_engine(db.load_settings())
     try:
         with db.create_session_factory(engine)() as second:
+            # KAB's badge, so this second session can really see and lock the task.
+            badge(second, KEY[0])
             yield second
     finally:
         engine.dispose()
@@ -40,7 +44,8 @@ def test_take_claims_the_oldest_queued_task(
     claim = session.get(Claim, KEY)
     assert claim is not None
     assert claim.worker_id == "worker-a"
-    assert claim.expires_at - claim.claimed_at == timedelta(seconds=60)
+    # The pick function's 60 seconds must match claims.py's CLAIM_LENGTH.
+    assert claim.expires_at - claim.claimed_at == CLAIM_LENGTH
 
 
 def test_a_locked_task_is_skipped(

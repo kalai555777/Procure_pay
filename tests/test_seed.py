@@ -1,16 +1,19 @@
 """Tests for the seed command and the tables' tenant rules."""
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from procure_pay import seed
 from procure_pay.fixed_identity import FIXED_REQUESTER_ID
 from procure_pay.models import Purchase, PurchaseCounter, Task, Tenant
+
+type Badge = Callable[[Session, str], None]
 
 TRACE_ID = "0" * 32
 
@@ -26,51 +29,78 @@ def _task(tenant_id: str, task_id: str, purchase_number: str | None) -> Task:
     )
 
 
-def test_seed_adds_both_tenants_and_their_counters(owner_session: Session) -> None:
+def _ids_named(session: Session, name: str) -> list[str]:
+    # The owner sees no tenant rows without a badge, so count through the lookup.
+    return list(
+        session.scalars(
+            text("SELECT * FROM tasks.tenant_id_for_name(:name)"), {"name": name}
+        )
+    )
+
+
+def test_seed_adds_both_tenants_and_their_counters(
+    owner_session: Session, badge: Badge
+) -> None:
     ids = seed.seed(owner_session)
     assert set(ids) == {"KAB Company", "Test Co."}
     assert all(re.fullmatch(r"t-[a-z0-9]{10}", tenant_id) for tenant_id in ids.values())
-    counters = {
-        counter.tenant_id: counter.next_number
-        for counter in owner_session.scalars(select(PurchaseCounter))
-    }
+    counters: dict[str, int] = {}
+    for tenant_id in ids.values():
+        # Each tenant's counter is visible only under its own badge.
+        badge(owner_session, tenant_id)
+        counter = owner_session.get(PurchaseCounter, tenant_id)
+        assert counter is not None
+        counters[tenant_id] = counter.next_number
     assert counters == {ids["KAB Company"]: 3105, ids["Test Co."]: 2001}
 
 
-def test_seed_twice_adds_nothing_and_keeps_counters(owner_session: Session) -> None:
+def test_seed_twice_adds_nothing_and_keeps_counters(
+    owner_session: Session, badge: Badge
+) -> None:
     first = seed.seed(owner_session)
+    badge(owner_session, first["KAB Company"])
     counter = owner_session.get(PurchaseCounter, first["KAB Company"])
     assert counter is not None
     counter.next_number = 3106
     owner_session.commit()
     assert seed.seed(owner_session) == first
-    assert owner_session.scalar(select(func.count()).select_from(Tenant)) == 2
+    assert _ids_named(owner_session, "KAB Company") == [first["KAB Company"]]
+    assert _ids_named(owner_session, "Test Co.") == [first["Test Co."]]
+    owner_session.refresh(counter)
     assert counter.next_number == 3106
 
 
-def test_seed_refuses_two_tenants_with_the_same_name(owner_session: Session) -> None:
-    owner_session.add_all(
-        [
-            Tenant(tenant_id="t-aaaaaaaaaa", name="KAB Company"),
-            Tenant(tenant_id="t-bbbbbbbbbb", name="KAB Company"),
-        ]
-    )
+def test_seed_refuses_two_tenants_with_the_same_name(
+    owner_session: Session, badge: Badge
+) -> None:
+    for tenant_id in ("t-aaaaaaaaaa", "t-bbbbbbbbbb"):
+        badge(owner_session, tenant_id)
+        owner_session.add(Tenant(tenant_id=tenant_id, name="KAB Company"))
+        owner_session.flush()
     owner_session.commit()
     with pytest.raises(seed.SeedError):
         seed.seed(owner_session)
 
 
-def test_task_cannot_name_a_missing_tenant(owner_session: Session) -> None:
+def test_task_cannot_name_a_missing_tenant(
+    owner_session: Session, badge: Badge
+) -> None:
     seed.seed(owner_session)
+    # Wearing the missing tenant's badge, the rule lets the row through, so the
+    # foreign key is what refuses it.
+    badge(owner_session, "t-zzzzzzzzzz")
     owner_session.add(_task("t-zzzzzzzzzz", "TK-0001", None))
     with pytest.raises(IntegrityError):
         owner_session.commit()
     owner_session.rollback()
 
 
-def test_task_cannot_point_at_another_tenants_purchase(owner_session: Session) -> None:
+def test_task_cannot_point_at_another_tenants_purchase(
+    owner_session: Session, badge: Badge
+) -> None:
     ids = seed.seed(owner_session)
     details: dict[str, Any] = {"item": "test"}
+    badge(owner_session, ids["Test Co."])
     owner_session.add(
         Purchase(
             tenant_id=ids["Test Co."],
@@ -82,6 +112,8 @@ def test_task_cannot_point_at_another_tenants_purchase(owner_session: Session) -
         )
     )
     owner_session.commit()
+    # KAB's badge: the rule passes, so the foreign key to the purchase refuses it.
+    badge(owner_session, ids["KAB Company"])
     owner_session.add(_task(ids["KAB Company"], "CB-2001-T01", "CB-2001"))
     with pytest.raises(IntegrityError):
         owner_session.commit()

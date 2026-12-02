@@ -1,8 +1,9 @@
 """Clearbuy's worker: claims tasks and runs the stub graph (L3, the orchestrator).
 
-Each pass takes the oldest queued task, keeps its claim renewed in a background
-thread, runs the graph, then finishes the task. SIGTERM ends the loop cleanly,
-so Docker and Fargate Spot can stop it.
+Each pass takes the oldest queued task of any tenant through the pick function,
+keeps its claim renewed in a background thread, runs the graph on one
+checkpoint connection set to the task's tenant, then finishes the task.
+SIGTERM ends the loop cleanly, so Docker and Fargate Spot can stop it.
 """
 
 import functools
@@ -12,8 +13,6 @@ import threading
 from collections.abc import Callable
 from types import FrameType
 
-from langgraph.checkpoint.postgres import PostgresSaver
-from langgraph.graph.state import CompiledStateGraph
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -26,13 +25,11 @@ from procure_pay.claims import (
     take_next_task,
     worker_identity,
 )
-from procure_pay.graph import StubState, build_graph, run_task
+from procure_pay.graph import run_task_for_tenant
 
 logger = logging.getLogger("procure_pay.worker")
 
 POLL_SECONDS = 2.0
-
-StubGraph = CompiledStateGraph[StubState, None, StubState, StubState]
 
 
 def _keep_renewing(
@@ -57,7 +54,7 @@ def _keep_renewing(
 
 def work_once(
     session_factory: sessionmaker[Session],
-    graph: StubGraph,
+    run_graph: Callable[[str, str], None],
     worker_id: str,
     renew_seconds: float = RENEW_EVERY_SECONDS,
 ) -> bool:
@@ -85,7 +82,8 @@ def work_once(
         )
         renewer.start()
         try:
-            run_task(graph, task.tenant_id, task.task_id)
+            # Runs on one checkpoint connection set to this task's tenant.
+            run_graph(task.tenant_id, task.task_id)
         except Exception:
             logger.exception("the graph failed on %s; not finishing", name)
             return True
@@ -139,9 +137,10 @@ def main() -> None:
     pool = db.create_checkpoint_pool(settings)
     pool.open(wait=True, timeout=30)
     try:
-        graph = build_graph(PostgresSaver(pool))
+        # No graph is built here: each task gets its own connection and tenant.
+        run_graph = functools.partial(run_task_for_tenant, pool)
         work = functools.partial(
-            work_once, db.create_session_factory(engine), graph, worker_identity()
+            work_once, db.create_session_factory(engine), run_graph, worker_identity()
         )
         run(stop, work)
     finally:

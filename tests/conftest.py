@@ -3,9 +3,12 @@
 The tests service logs in as the superuser. These fixtures make the roles once,
 create each test's database as the superuser with the shared database's gate
 rules, run the migrations as clearbuy_owner, and leave the default login as
-clearbuy_tasks, as the api service and the worker use (M1-17).
+clearbuy_tasks, as the api service and the worker use (M1-17). Tests that touch
+tables directly wear a tenant badge (the badge fixture), because row-level
+security shows nothing without one (M1-18).
 """
 
+import functools
 import os
 import uuid
 from collections.abc import Callable, Iterator
@@ -15,14 +18,14 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg import sql
 from psycopg.rows import TupleRow
-from sqlalchemy import URL, create_engine
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import URL, create_engine, event, text
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
 
-from procure_pay import db, seed, setup_database, worker
-from procure_pay.graph import build_graph
+from procure_pay import db, seed, setup_database
+from procure_pay.graph import run_task_for_tenant
 from procure_pay.main import app
 from procure_pay.models import Purchase, Task, Tenant
 from procure_pay.purchases import get_session
@@ -31,6 +34,10 @@ from procure_pay.setup_database import OWNER_ROLE, TASKS_ROLE
 type ConnectAs = Callable[[str, str], psycopg.Connection[TupleRow]]
 type Login = Callable[[str], None]
 type Superuser = tuple[db.DatabaseSettings, str]
+type Badge = Callable[[Session, str], None]
+type RunGraph = Callable[[str, str], None]
+
+KAB_TEST = "t-kabtest001"
 
 
 def _connect(
@@ -83,6 +90,30 @@ def login(monkeypatch: pytest.MonkeyPatch, role_passwords: dict[str, str]) -> Lo
         monkeypatch.setenv("DATABASE_PASSWORD", role_passwords[role])
 
     return switch
+
+
+def _badge_on_begin(
+    session: Session, transaction: SessionTransaction, connection: Connection
+) -> None:
+    # At the start of every transaction, put the test's tenant badge back on.
+    connection.execute(
+        text("SELECT set_config('app.tenant_id', :tenant, true)"),
+        {"tenant": session.info["test_tenant"]},
+    )
+
+
+@pytest.fixture
+def badge() -> Badge:
+    # Tests read and write tables directly, so they wear a badge as the app does
+    # (db.set_tenant): now, and again at the start of each later transaction.
+    def wear(session: Session, tenant_id: str) -> None:
+        if "test_tenant" not in session.info:
+            event.listen(session, "after_begin", _badge_on_begin)
+        session.info["test_tenant"] = tenant_id
+        if session.in_transaction():
+            db.set_tenant(session, tenant_id)
+
+    return wear
 
 
 @pytest.fixture
@@ -176,12 +207,16 @@ REQUESTER = "6f1c2e9a-3b7d-4e2a-9c5f-0d8b7a1e4c23"
 
 
 @pytest.fixture
-def queued_task(session: Session, owner_session: Session) -> Task:
-    owner_session.add(Tenant(tenant_id="t-kabtest001", name="KAB Company"))
+def queued_task(session: Session, owner_session: Session, badge: Badge) -> Task:
+    # Under FORCE even the owner needs a badge. Both sessions keep KAB's test
+    # badge for the rest of the test, so its checks see KAB's rows.
+    badge(owner_session, KAB_TEST)
+    owner_session.add(Tenant(tenant_id=KAB_TEST, name="KAB Company"))
     owner_session.commit()
+    badge(session, KAB_TEST)
     session.add(
         Purchase(
-            tenant_id="t-kabtest001",
+            tenant_id=KAB_TEST,
             purchase_number="CB-3105",
             requester=REQUESTER,
             request_details={"summary": "Renew Solid licences"},
@@ -191,7 +226,7 @@ def queued_task(session: Session, owner_session: Session) -> Task:
     )
     session.flush()
     task = Task(
-        tenant_id="t-kabtest001",
+        tenant_id=KAB_TEST,
         task_id="CB-3105-T01",
         purchase_number="CB-3105",
         requester=REQUESTER,
@@ -236,10 +271,12 @@ def session_factory(migrated_database: str) -> Iterator[sessionmaker[Session]]:
 
 
 @pytest.fixture
-def graph(migrated_database: str) -> Iterator[worker.StubGraph]:
+def run_graph(migrated_database: str) -> Iterator[RunGraph]:
+    # The real run function (one checkpoint connection per task, its tenant
+    # set), bound to a checkpoint pool, as worker.main() does.
     pool = db.create_checkpoint_pool(db.load_settings())
     pool.open(wait=True, timeout=10)
     try:
-        yield build_graph(PostgresSaver(pool))
+        yield functools.partial(run_task_for_tenant, pool)
     finally:
         pool.close()

@@ -9,13 +9,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from procure_pay import db, tracing
 from procure_pay.errors import INTERNAL_ERROR_MESSAGE, ClearbuyError
 from procure_pay.fixed_identity import FIXED_REQUESTER_ID, FIXED_TENANT_NAME
-from procure_pay.models import Purchase, PurchaseCounter, Task, Tenant
+from procure_pay.models import Purchase, PurchaseCounter, Task
 
 router = APIRouter(prefix="/v1")
 
@@ -77,11 +77,16 @@ def _not_ready() -> ClearbuyError:
 
 
 def _fixed_tenant_id(session: Session) -> str:
-    query = select(Tenant).where(Tenant.name == FIXED_TENANT_NAME)
-    tenants = session.scalars(query).all()
-    if len(tenants) != 1:
+    # The stand-in until M1-22: clearbuy_tasks may not read settings.tenants,
+    # so it asks the narrow lookup function, which returns IDs only (item 70).
+    ids = session.scalars(
+        text("SELECT * FROM tasks.tenant_id_for_name(:name)"),
+        {"name": FIXED_TENANT_NAME},
+    ).all()
+    if len(ids) != 1:
         raise _not_ready()
-    return tenants[0].tenant_id
+    tenant_id: str = ids[0]
+    return tenant_id
 
 
 def _reply_for(task: Task) -> SubmitReply:
@@ -103,6 +108,8 @@ def submit_purchase(
     """Save a new purchase and its first task, or return the original for a repeat."""
     key = _parse_key(idempotency_key)
     tenant_id = _fixed_tenant_id(session)
+    # Badge on for this transaction: every query below sees only this tenant.
+    db.set_tenant(session, tenant_id)
     fingerprint = _fingerprint(body)
 
     counter_query = (

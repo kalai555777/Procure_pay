@@ -3,15 +3,17 @@
 import signal
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
-from procure_pay import worker
+from procure_pay import db, worker
 from procure_pay.models import Claim, Task
 from procure_pay.task_updates import COMPLETED, RUNNING
+
+type RunGraph = Callable[[str, str], None]
 
 KEY = ("t-kabtest001", "CB-3105-T01")
 
@@ -26,18 +28,18 @@ def restore_signal_handlers() -> Iterator[None]:
 
 
 def test_nothing_queued_means_no_work(
-    session_factory: sessionmaker[Session], graph: worker.StubGraph
+    session_factory: sessionmaker[Session], run_graph: RunGraph
 ) -> None:
-    assert worker.work_once(session_factory, graph, "worker-a") is False
+    assert worker.work_once(session_factory, run_graph, "worker-a") is False
 
 
 def test_one_pass_completes_cb_3105(
     session: Session,
     queued_task: Task,
     session_factory: sessionmaker[Session],
-    graph: worker.StubGraph,
+    run_graph: RunGraph,
 ) -> None:
-    assert worker.work_once(session_factory, graph, "worker-a") is True
+    assert worker.work_once(session_factory, run_graph, "worker-a") is True
     session.refresh(queued_task)
     assert (queued_task.status, queued_task.version) == (COMPLETED, 3)
     assert session.get(Claim, KEY) is None
@@ -45,39 +47,40 @@ def test_one_pass_completes_cb_3105(
         text("SELECT DISTINCT thread_id FROM tasks.checkpoints")
     ).all()
     assert threads == ["t-kabtest001:CB-3105-T01"]
+    # The checkpoint took its tenant from the connection's badge (job 6's default).
+    tenants = session.scalars(
+        text("SELECT DISTINCT tenant_id FROM tasks.checkpoints")
+    ).all()
+    assert tenants == [KEY[0]]
 
 
 def test_the_claim_is_renewed_during_a_long_step(
-    monkeypatch: pytest.MonkeyPatch,
     session: Session,
     queued_task: Task,
     session_factory: sessionmaker[Session],
-    graph: worker.StubGraph,
 ) -> None:
-    def slow(graph: worker.StubGraph, tenant_id: str, task_id: str) -> None:
+    def slow(tenant_id: str, task_id: str) -> None:
         time.sleep(0.2)
 
-    monkeypatch.setattr(worker, "run_task", slow)
-    assert worker.work_once(session_factory, graph, "worker-a", renew_seconds=0.05)
+    assert worker.work_once(session_factory, slow, "worker-a", renew_seconds=0.05)
     session.refresh(queued_task)
     assert queued_task.status == COMPLETED
 
 
 def test_a_lost_claim_is_not_finished(
-    monkeypatch: pytest.MonkeyPatch,
     session: Session,
     queued_task: Task,
     session_factory: sessionmaker[Session],
-    graph: worker.StubGraph,
 ) -> None:
-    def stolen(graph: worker.StubGraph, tenant_id: str, task_id: str) -> None:
+    def stolen(tenant_id: str, task_id: str) -> None:
         with session_factory() as other:
+            # The helper session needs the task's badge to see its claim.
+            db.set_tenant(other, tenant_id)
             other.execute(text("UPDATE tasks.claims SET worker_id = 'worker-b'"))
             other.commit()
         time.sleep(0.2)
 
-    monkeypatch.setattr(worker, "run_task", stolen)
-    assert worker.work_once(session_factory, graph, "worker-a", renew_seconds=0.05)
+    assert worker.work_once(session_factory, stolen, "worker-a", renew_seconds=0.05)
     session.refresh(queued_task)
     assert queued_task.status == RUNNING
     claim = session.get(Claim, KEY)
@@ -86,36 +89,31 @@ def test_a_lost_claim_is_not_finished(
 
 
 def test_a_failed_step_is_not_finished(
-    monkeypatch: pytest.MonkeyPatch,
     session: Session,
     queued_task: Task,
     session_factory: sessionmaker[Session],
-    graph: worker.StubGraph,
 ) -> None:
-    def broken(graph: worker.StubGraph, tenant_id: str, task_id: str) -> None:
+    def broken(tenant_id: str, task_id: str) -> None:
         raise RuntimeError("stub step failed")
 
-    monkeypatch.setattr(worker, "run_task", broken)
-    assert worker.work_once(session_factory, graph, "worker-a")
+    assert worker.work_once(session_factory, broken, "worker-a")
     session.refresh(queued_task)
     assert queued_task.status == RUNNING
     assert session.get(Claim, KEY) is not None
 
 
 def test_a_changed_task_is_not_finished(
-    monkeypatch: pytest.MonkeyPatch,
     session: Session,
     queued_task: Task,
     session_factory: sessionmaker[Session],
-    graph: worker.StubGraph,
 ) -> None:
-    def changed(graph: worker.StubGraph, tenant_id: str, task_id: str) -> None:
+    def changed(tenant_id: str, task_id: str) -> None:
         with session_factory() as other:
+            db.set_tenant(other, tenant_id)
             other.execute(text("UPDATE tasks.tasks SET version = 9"))
             other.commit()
 
-    monkeypatch.setattr(worker, "run_task", changed)
-    assert worker.work_once(session_factory, graph, "worker-a")
+    assert worker.work_once(session_factory, changed, "worker-a")
     session.refresh(queued_task)
     assert (queued_task.status, queued_task.version) == (RUNNING, 9)
     assert session.get(Claim, KEY) is not None

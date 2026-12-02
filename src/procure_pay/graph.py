@@ -1,7 +1,8 @@
 """The stub LangGraph graph that M1 runs for a task (L3, the orchestrator).
 
 One node, saved by LangGraph's PostgreSQL saver with sync durability: each
-checkpoint is written before the graph carries on (AD-061).
+checkpoint is written before the graph carries on (AD-061). Each task runs on
+one checkpoint connection set to its tenant (CF-113 item 69).
 """
 
 from typing import TypedDict
@@ -9,6 +10,11 @@ from typing import TypedDict
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from psycopg import Connection
+from psycopg.rows import DictRow
+from psycopg_pool import ConnectionPool
+
+from procure_pay import db
 
 
 class StubState(TypedDict):
@@ -50,3 +56,18 @@ def run_task(
         {"configurable": {"thread_id": thread_id_for(tenant_id, task_id)}},
         durability="sync",
     )
+
+
+def run_task_for_tenant(
+    pool: ConnectionPool[Connection[DictRow]], tenant_id: str, task_id: str
+) -> None:
+    """Run one task on one checkpoint connection set to the task's tenant.
+
+    LangGraph's connections autocommit, so the tenant is set for the whole
+    connection; the pool's reset clears it when the connection goes back.
+    """
+    # One connection for the whole task: every save carries this tenant.
+    with pool.connection() as connection:
+        db.set_connection_tenant(connection, tenant_id)
+        saver = PostgresSaver(connection)
+        run_task(build_graph(saver), tenant_id, task_id)

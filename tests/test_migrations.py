@@ -17,7 +17,7 @@ EXPECTED_TABLES = {
     "tasks.purchases",
     "tasks.tasks",
 }
-HEAD = "f0be2caa233c"
+HEAD = "9c4e1b7d2a60"
 
 
 def _clearbuy_tables() -> set[str]:
