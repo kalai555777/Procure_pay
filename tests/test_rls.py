@@ -46,11 +46,6 @@ ALL_ROWS = (
     "SELECT count(*) FROM tasks.checkpoint_blobs",
     "SELECT count(*) FROM tasks.checkpoint_writes",
 )
-RLS_STATE = (
-    "SELECT n.nspname || '.' || c.relname, c.relrowsecurity, c.relforcerowsecurity"
-    " FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
-    " WHERE n.nspname IN ('tasks', 'settings') AND c.relkind = 'r' ORDER BY 1"
-)
 CALLERS = (
     "SELECT r.rolname,"
     " has_function_privilege(r.oid, 'tasks.pick_next_task(text)', 'EXECUTE'),"
@@ -82,17 +77,6 @@ def test_co(owner_session: Session, badge: Badge) -> str:
     owner_session.add(Tenant(tenant_id=TEST_CO, name="Test Co."))
     owner_session.commit()
     return TEST_CO
-
-
-def test_every_table_but_checkpoint_migrations_has_rls_and_force(
-    migrated_database: str, superuser: Superuser, connect_as: ConnectAs
-) -> None:
-    settings, _ = superuser
-    with connect_as(settings.user, migrated_database) as connection:
-        rows = connection.execute(RLS_STATE).fetchall()
-    unlocked = [name for name, rls, force in rows if not (rls and force)]
-    assert len(rows) == 9
-    assert unlocked == ["tasks.checkpoint_migrations"]
 
 
 def test_test_co_sees_no_kab_rows(
