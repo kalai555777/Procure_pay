@@ -87,9 +87,13 @@ SCHEMA_CASES = [
 ]
 
 OWN_SCHEMA = {TASKS_ROLE: "tasks", SETTINGS_ROLE: "settings"}
-# Since M1-18 (item 70) no role has rights outside its own schema.
+# Since M1-18 (item 70) no role has table rights outside its own schema. The one
+# door (item 93): clearbuy_tasks may use records only to call records.write_event.
 TABLES_OUTSIDE: dict[str, list[tuple[str, ...]]] = {TASKS_ROLE: [], SETTINGS_ROLE: []}
-DOORS_OUTSIDE: dict[str, list[tuple[str, ...]]] = {TASKS_ROLE: [], SETTINGS_ROLE: []}
+DOORS_OUTSIDE: dict[str, list[tuple[str, ...]]] = {
+    TASKS_ROLE: [("records",)],
+    SETTINGS_ROLE: [],
+}
 
 TABLE_RIGHTS_OUTSIDE = (
     "SELECT n.nspname, c.relname, a.privilege_type FROM pg_class c"
@@ -233,5 +237,5 @@ def test_setup_main_is_safe_to_rerun(capsys: pytest.CaptureFixture[str]) -> None
     setup_database.main()
     setup_database.main()
     printed = capsys.readouterr().out
-    assert printed.count("Role ready: ") == 10
+    assert printed.count("Role ready: ") == 12
     assert printed.count("Databases ready: ") == 2

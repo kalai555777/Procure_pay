@@ -1,7 +1,8 @@
-"""Failure tests (M1-18): row-level security keeps each tenant's rows apart.
+"""Failure tests (M1-18, M1-23): row-level security keeps each tenant's rows apart.
 
 Each test wears a tenant badge the way the app does (app.tenant_id) and checks
-what PostgreSQL itself lets it see, write and call (CF-113 items 67 to 79).
+what PostgreSQL itself lets it see, write and call (CF-113 items 67 to 79, and
+93 to 103 for records).
 """
 
 import uuid
@@ -9,6 +10,7 @@ from collections.abc import Callable
 
 import psycopg
 import pytest
+from fastapi.testclient import TestClient
 from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg import sql
 from psycopg.errors import ForeignKeyViolation, InsufficientPrivilege, NotNullViolation
@@ -18,12 +20,14 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session, sessionmaker
 
 from procure_pay import db, setup_database, worker
-from procure_pay.fixed_identity import FIXED_REQUESTER_ID
+from procure_pay.fixed_identity import FIXED_REQUESTER_ID, FIXED_TENANT_NAME
 from procure_pay.graph import build_graph, run_task, run_task_for_tenant
 from procure_pay.models import Task, Tenant
 from procure_pay.setup_database import (
     DEFINER_ROLE,
+    NOLOGIN_ROLES,
     OWNER_ROLE,
+    RECORDS_ROLE,
     SETTINGS_ROLE,
     TASKS_ROLE,
 )
@@ -57,6 +61,28 @@ FUNCTION_OWNERS = (
     " JOIN pg_namespace n ON n.oid = p.pronamespace"
     " WHERE n.nspname = 'tasks' ORDER BY 1"
 )
+RECORD_CALLERS = (
+    "SELECT r.rolname, has_function_privilege(r.oid,"
+    " 'records.write_event(text, text, text, text, text, text, text, text)',"
+    " 'EXECUTE') FROM pg_roles r WHERE r.rolname = ANY(%s) ORDER BY 1"
+)
+RECORD_FUNCTION_OWNERS = (
+    "SELECT p.proname, p.proowner::regrole::text, p.prosecdef FROM pg_proc p"
+    " JOIN pg_namespace n ON n.oid = p.pronamespace"
+    " WHERE n.nspname = 'records' ORDER BY 1"
+)
+# Each month's partition and the DEFAULT one, made by job 8 (the records schema
+# and table): rights taken off every partition, to show the parent's suffice.
+PARTITION_INSERT_OFF = (
+    "REVOKE INSERT ON records.events_2026_12, records.events_2027_01,"
+    " records.events_2027_02, records.events_2027_03, records.events_2027_04,"
+    " records.events_2027_05, records.events_2027_06, records.events_default"
+    " FROM clearbuy_records"
+)
+TENANT_FOR_NAME = "SELECT * FROM tasks.tenant_id_for_name(%s)"
+BADGE_ON = "SELECT set_config('app.tenant_id', %s, false)"
+RECORD_COUNT = "SELECT count(*) FROM records.events"
+SUBMIT = {"summary": "Renew the Solid design licence for 12 seats"}
 
 
 def _task(tenant_id: str, task_id: str) -> Task:
@@ -193,30 +219,35 @@ def test_a_checkpoint_with_no_tenant_is_refused(migrated_database: str) -> None:
         pool.close()
 
 
-def test_check_roles_allows_only_the_owners_grant_on_the_definer(
-    superuser: Superuser, connect_as: ConnectAs
+@pytest.mark.parametrize("nologin_role", NOLOGIN_ROLES)
+def test_check_roles_allows_only_the_owners_grant_on_each_no_login_role(
+    superuser: Superuser, connect_as: ConnectAs, nologin_role: str
 ) -> None:
-    # Items 78 and 79: the owner's SET-only row passes; any other member fails.
+    # Items 78 and 79, widened in M1-23: the owner's SET-only row passes; any
+    # other member of a no-login role fails.
     settings, _ = superuser
     member = sql.Identifier(f"test_member_{uuid.uuid4().hex[:8]}")
-    definer = sql.Identifier(DEFINER_ROLE)
-    roles = (*setup_database.ROLE_PASSWORD_VARIABLES, DEFINER_ROLE)
+    granted = sql.Identifier(nologin_role)
+    roles = (*setup_database.ROLE_PASSWORD_VARIABLES, *NOLOGIN_ROLES)
     with connect_as(settings.user, settings.name) as connection:
         setup_database.check_roles(connection, roles)
         connection.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(member))
         try:
-            connection.execute(sql.SQL("GRANT {} TO {}").format(definer, member))
+            connection.execute(sql.SQL("GRANT {} TO {}").format(granted, member))
             with pytest.raises(setup_database.SetupError, match="can use"):
-                setup_database.check_roles(connection, (DEFINER_ROLE,))
+                setup_database.check_roles(connection, (nologin_role,))
         finally:
             connection.execute(sql.SQL("DROP ROLE {}").format(member))
 
 
-def test_the_definer_cannot_log_in(superuser: Superuser, connect_as: ConnectAs) -> None:
+@pytest.mark.parametrize("nologin_role", NOLOGIN_ROLES)
+def test_no_login_roles_cannot_log_in(
+    superuser: Superuser, connect_as: ConnectAs, nologin_role: str
+) -> None:
     settings, _ = superuser
     with connect_as(settings.user, settings.name) as connection:
         row = connection.execute(
-            "SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (DEFINER_ROLE,)
+            "SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (nologin_role,)
         ).fetchone()
     assert row == (False,)
 
@@ -248,3 +279,104 @@ def test_both_functions_belong_to_the_definer_and_run_as_it(
         ("pick_next_task", DEFINER_ROLE, True),
         ("tenant_id_for_name", DEFINER_ROLE, True),
     ]
+
+
+def _submit(client: TestClient) -> None:
+    reply = client.post(
+        "/v1/purchases", json=SUBMIT, headers={"Idempotency-Key": str(uuid.uuid4())}
+    )
+    assert reply.status_code == 202
+
+
+def test_only_clearbuy_tasks_may_call_write_event(
+    migrated_database: str, superuser: Superuser, connect_as: ConnectAs
+) -> None:
+    # Item 93: the one door into records; clearbuy_records owns it.
+    settings, _ = superuser
+    roles = [DEFINER_ROLE, OWNER_ROLE, RECORDS_ROLE, SETTINGS_ROLE, TASKS_ROLE]
+    with connect_as(settings.user, migrated_database) as connection:
+        rows = connection.execute(RECORD_CALLERS, (roles,)).fetchall()
+    assert rows == [
+        (DEFINER_ROLE, False),
+        (OWNER_ROLE, False),
+        (RECORDS_ROLE, True),
+        (SETTINGS_ROLE, False),
+        (TASKS_ROLE, True),
+    ]
+
+
+def test_write_event_belongs_to_clearbuy_records_and_runs_as_it(
+    migrated_database: str, superuser: Superuser, connect_as: ConnectAs
+) -> None:
+    settings, _ = superuser
+    with connect_as(settings.user, migrated_database) as connection:
+        rows = connection.execute(RECORD_FUNCTION_OWNERS).fetchall()
+    assert rows == [("write_event", RECORDS_ROLE, True)]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        pytest.param(RECORD_COUNT, id="read"),
+        pytest.param(
+            "INSERT INTO records.events (trace_id, step_id, part, operation, outcome)"
+            " VALUES ('0123456789abcdef0123456789abcdef', '0123456789abcdef',"
+            " 'L1', 'purchase_submitted', 'ok')",
+            id="write",
+        ),
+    ],
+)
+def test_clearbuy_tasks_cannot_read_or_write_records_directly(
+    migrated_database: str, connect_as: ConnectAs, statement: str
+) -> None:
+    # Done when (#23): only records.write_event may write; nobody reads (E6).
+    with connect_as(TASKS_ROLE, migrated_database) as connection:
+        with pytest.raises(InsufficientPrivilege):
+            connection.execute(statement)
+
+
+def test_test_co_sees_no_kab_records(
+    seeded_client: TestClient, migrated_database: str, connect_as: ConnectAs
+) -> None:
+    # Done when (#23): a query as Test Co. sees no KAB records. Read as the
+    # owner, the only role that may read records, under each tenant's badge.
+    _submit(seeded_client)
+    with connect_as(OWNER_ROLE, migrated_database) as connection:
+        kab_id = connection.execute(TENANT_FOR_NAME, (FIXED_TENANT_NAME,)).fetchone()
+        test_co_id = connection.execute(TENANT_FOR_NAME, ("Test Co.",)).fetchone()
+        assert kab_id is not None and test_co_id is not None
+        assert connection.execute(RECORD_COUNT).fetchone() == (0,)
+        connection.execute(BADGE_ON, test_co_id)
+        assert connection.execute(RECORD_COUNT).fetchone() == (0,)
+        connection.execute(BADGE_ON, kab_id)
+        assert connection.execute(RECORD_COUNT).fetchone() == (1,)
+
+
+def test_the_default_partition_is_empty(
+    seeded_client: TestClient,
+    migrated_database: str,
+    superuser: Superuser,
+    connect_as: ConnectAs,
+) -> None:
+    # Done when (#23): records reach their month's partition, never DEFAULT.
+    _submit(seeded_client)
+    settings, _ = superuser
+    with connect_as(settings.user, migrated_database) as connection:
+        assert connection.execute(RECORD_COUNT).fetchone() == (1,)
+        default = "SELECT count(*) FROM records.events_default"
+        assert connection.execute(default).fetchone() == (0,)
+
+
+def test_an_insert_through_the_parent_needs_rights_on_the_parent_only(
+    seeded_client: TestClient,
+    migrated_database: str,
+    superuser: Superuser,
+    connect_as: ConnectAs,
+) -> None:
+    # E6: with INSERT taken off every partition, the submit's record still lands.
+    with connect_as(OWNER_ROLE, migrated_database) as owner:
+        owner.execute(PARTITION_INSERT_OFF)
+    _submit(seeded_client)
+    settings, _ = superuser
+    with connect_as(settings.user, migrated_database) as connection:
+        assert connection.execute(RECORD_COUNT).fetchone() == (1,)

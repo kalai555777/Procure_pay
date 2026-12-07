@@ -11,7 +11,7 @@ from opentelemetry.propagators.textmap import (
     default_getter,
     default_setter,
 )
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 
 REQUEST_ID_PREFIX = "req-"
 
@@ -69,3 +69,22 @@ def current_trace_id() -> int:
     if not span_context.is_valid:
         raise RuntimeError("No active span: start one before asking for the request ID")
     return span_context.trace_id
+
+
+def current_step_ids() -> tuple[str, str | None]:
+    """Return the current span's ID and its parent's, as 16 hex characters each.
+
+    These are a record's step ID and parent step ID (Appendix F). The parent is
+    None for a span with no parent, or for a span the SDK did not make, since
+    only the SDK's spans know their parent.
+
+    Raises:
+        RuntimeError: No span is active.
+    """
+    span = trace.get_current_span()
+    span_context = span.get_span_context()
+    if not span_context.is_valid:
+        raise RuntimeError("No active span: start one before asking for the step ID")
+    parent = span.parent if isinstance(span, ReadableSpan) else None
+    parent_id = trace.format_span_id(parent.span_id) if parent is not None else None
+    return trace.format_span_id(span_context.span_id), parent_id

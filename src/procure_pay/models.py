@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    Computed,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -127,3 +128,39 @@ class Claim(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Event(Base):
+    """One record (P3), such as "purchase submitted" for CB-3105-T01.
+
+    Only the parent table is described here. Job 8 (the records schema and
+    table) makes its monthly partitions, their locks, and records.write_event,
+    the only way in. No foreign key to settings.tenants, on purpose: records
+    outlive what they describe.
+    """
+
+    __tablename__ = "events"
+    __table_args__ = {
+        "schema": "records",
+        "postgresql_partition_by": "RANGE (recorded_at)",
+    }
+
+    record_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, primary_key=True, server_default=func.gen_random_uuid()
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), primary_key=True, server_default=func.now()
+    )
+    tenant_id: Mapped[str] = mapped_column(String(12))
+    trace_id: Mapped[str] = mapped_column(String(32))
+    # Built by PostgreSQL from trace_id, so the two can never disagree.
+    request_id: Mapped[str | None] = mapped_column(
+        String(20), Computed("'req-' || left(trace_id, 16)", persisted=True)
+    )
+    task_id: Mapped[str | None] = mapped_column(String(24))
+    step_id: Mapped[str] = mapped_column(String(16))
+    parent_step_id: Mapped[str | None] = mapped_column(String(16))
+    identity_id: Mapped[str | None] = mapped_column(String(64))
+    part: Mapped[str] = mapped_column(String(8))
+    operation: Mapped[str] = mapped_column(String(64))
+    outcome: Mapped[str] = mapped_column(String(16))

@@ -3,12 +3,15 @@
 import re
 import uuid
 from collections.abc import Callable
+from datetime import UTC
+from typing import Any
 
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select, text
+from sqlalchemy import Row, func, select, text
 from sqlalchemy.orm import Session
 
 from procure_pay.fixed_identity import FIXED_REQUESTER_ID, FIXED_TENANT_NAME
+from procure_pay.main import app
 from procure_pay.models import Purchase, PurchaseCounter, Task
 
 type Badge = Callable[[Session, str], None]
@@ -16,6 +19,13 @@ type Badge = Callable[[Session, str], None]
 BODY = {"summary": "Renew the Solid design licence for 12 seats"}
 URL = "/v1/purchases"
 REQUEST_ID = re.compile(r"req-[0-9a-f]{16}")
+STEP_ID = re.compile(r"[0-9a-f]{16}")
+# Every record the badge's tenant can see, with the partition each lives in.
+RECORDS = (
+    "SELECT tenant_id, trace_id, request_id, task_id, step_id, parent_step_id,"
+    " identity_id, part, operation, outcome, recorded_at,"
+    " tableoid::regclass::text AS partition FROM records.events"
+)
 
 
 def _headers(key: str | None = None) -> dict[str, str]:
@@ -120,3 +130,75 @@ def test_without_kab_the_service_is_not_ready(client: TestClient) -> None:
     reply = client.post(URL, json=BODY, headers=_headers())
     assert reply.status_code == 503
     assert reply.json()["error"]["code"] == "fixed_tenant_unavailable"
+
+
+def _kab_records(owner: Session, badge: Badge) -> tuple[str, list[Row[Any]]]:
+    # No app role may read records (M1-23, E6): read them as clearbuy_owner,
+    # which under FORCE sees only the tenant on its badge, KAB's here.
+    kab: str = owner.scalars(
+        text("SELECT * FROM tasks.tenant_id_for_name(:name)"),
+        {"name": FIXED_TENANT_NAME},
+    ).one()
+    badge(owner, kab)
+    return kab, list(owner.execute(text(RECORDS)).all())
+
+
+def test_the_submit_leaves_one_record_with_its_ids(
+    seeded_client: TestClient, owner_session: Session, badge: Badge
+) -> None:
+    # Done when (#23): the "purchase submitted" record carries its IDs.
+    data = seeded_client.post(URL, json=BODY, headers=_headers()).json()
+    kab, rows = _kab_records(owner_session, badge)
+    assert len(rows) == 1
+    record = rows[0]
+    task = owner_session.scalars(select(Task)).one()
+    assert record.tenant_id == kab
+    assert record.request_id == data["request_id"]
+    assert record.trace_id == task.trace_id
+    assert record.task_id == "CB-3105-T01"
+    assert STEP_ID.fullmatch(record.step_id)
+    assert record.parent_step_id is None or STEP_ID.fullmatch(record.parent_step_id)
+    assert (record.identity_id, record.part, record.operation, record.outcome) == (
+        FIXED_REQUESTER_ID,
+        "L1",
+        "purchase_submitted",
+        "ok",
+    )
+    month = record.recorded_at.astimezone(UTC).strftime("%Y_%m")
+    assert record.partition == f"records.events_{month}"
+
+
+def test_a_repeat_writes_no_second_record(
+    seeded_client: TestClient, owner_session: Session, badge: Badge
+) -> None:
+    headers = _headers()
+    seeded_client.post(URL, json=BODY, headers=headers)
+    seeded_client.post(URL, json=BODY, headers=headers)
+    _, rows = _kab_records(owner_session, badge)
+    assert len(rows) == 1
+
+
+def test_a_failed_submit_leaves_no_record(
+    seeded_client: TestClient, owner_session: Session, badge: Badge
+) -> None:
+    # CB-3105 is taken, so saving the purchase fails; the record written in the
+    # same transaction must be undone with it (Chapter 15.3).
+    kab, _ = _kab_records(owner_session, badge)
+    owner_session.add(
+        Purchase(
+            tenant_id=kab,
+            purchase_number="CB-3105",
+            requester=FIXED_REQUESTER_ID,
+            request_details={"summary": "Already here"},
+            stage="ST1",
+            status="in_progress",
+        )
+    )
+    owner_session.commit()
+    reply = TestClient(app, raise_server_exceptions=False).post(
+        URL, json=BODY, headers=_headers()
+    )
+    assert reply.status_code == 500
+    _, rows = _kab_records(owner_session, badge)
+    assert rows == []
+    assert owner_session.scalar(select(func.count()).select_from(Task)) == 0

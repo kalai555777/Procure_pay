@@ -3,9 +3,12 @@
 Run with ``python -m procure_pay.setup_database`` as the superuser: the
 ``setup`` Compose service on the laptop and in CI, RDS's master login in
 Phase B. Safe to rerun: it creates what is missing and resets the rest.
-Rights on schemas and tables come from migration job 5, not from here.
-clearbuy_definer has no login: it only owns migration job 7's narrow
-functions, and only clearbuy_owner may act as it (CF-113 items 67, 78, 79).
+Rights on schemas and tables come from migration job 5 (each role's rights),
+not from here.
+clearbuy_definer and clearbuy_records have no login: each only owns narrow
+SECURITY DEFINER functions, from job 7 (row-level security and FORCE) and
+job 8 (the records schema and table); only clearbuy_owner may act as them,
+never inherit them (CF-113 items 67, 78, 79; widened in M1-23).
 """
 
 import os
@@ -22,6 +25,10 @@ SETTINGS_ROLE = "clearbuy_settings"
 EXAMPLE_ROLE = "clearbuy_example"
 # NOLOGIN: nobody signs in as it; it owns the SECURITY DEFINER functions.
 DEFINER_ROLE = "clearbuy_definer"
+# NOLOGIN: owns records' one insert function, and alone may write records.
+RECORDS_ROLE = "clearbuy_records"
+# The no-login function owners: the owner may act as each, never inherit it.
+NOLOGIN_ROLES = (DEFINER_ROLE, RECORDS_ROLE)
 EXAMPLE_DATABASE = "clearbuy_example"
 
 ROLE_PASSWORD_VARIABLES = {
@@ -72,7 +79,7 @@ def connect_as_superuser(settings: db.DatabaseSettings) -> psycopg.Connection[Tu
 def ensure_roles(
     connection: psycopg.Connection[TupleRow], passwords: dict[str, str]
 ) -> None:
-    """Create or reset each login role and the definer role, then check them all."""
+    """Create or reset each login role and each no-login role, then check them all."""
     for role, password in passwords.items():
         exists = connection.execute(
             "SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)
@@ -85,14 +92,15 @@ def ensure_roles(
         connection.execute(
             statement.format(sql.Identifier(role), sql.Literal(password))
         )
-    ensure_definer_role(connection)
-    check_roles(connection, (*passwords, DEFINER_ROLE))
+    for role in NOLOGIN_ROLES:
+        ensure_nologin_role(connection, role)
+    check_roles(connection, (*passwords, *NOLOGIN_ROLES))
 
 
-def ensure_definer_role(connection: psycopg.Connection[TupleRow]) -> None:
-    """Create or reset clearbuy_definer with no login; let the owner act as it."""
+def ensure_nologin_role(connection: psycopg.Connection[TupleRow], role: str) -> None:
+    """Create or reset one no-login function owner; let the owner act as it."""
     exists = connection.execute(
-        "SELECT 1 FROM pg_roles WHERE rolname = %s", (DEFINER_ROLE,)
+        "SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)
     ).fetchone()
     # A rerun puts it back to NOLOGIN with no password, whatever was changed.
     statement = (
@@ -100,12 +108,12 @@ def ensure_definer_role(connection: psycopg.Connection[TupleRow]) -> None:
         if exists
         else sql.SQL("CREATE ROLE {} NOLOGIN")
     )
-    connection.execute(statement.format(sql.Identifier(DEFINER_ROLE)))
+    connection.execute(statement.format(sql.Identifier(role)))
     # SET TRUE: clearbuy_owner can switch to it (needed to hand over ownership).
-    # INHERIT FALSE: the owner's own sessions never get the definer's reach.
+    # INHERIT FALSE: the owner's own sessions never get this role's reach.
     connection.execute(
         sql.SQL("GRANT {} TO {} WITH INHERIT FALSE, SET TRUE").format(
-            sql.Identifier(DEFINER_ROLE), sql.Identifier(OWNER_ROLE)
+            sql.Identifier(role), sql.Identifier(OWNER_ROLE)
         )
     )
 
@@ -113,7 +121,7 @@ def ensure_definer_role(connection: psycopg.Connection[TupleRow]) -> None:
 def check_roles(
     connection: psycopg.Connection[TupleRow], roles: tuple[str, ...]
 ) -> None:
-    """Refuse a special power, a membership, or anyone able to use the definer.
+    """Refuse a special power, a membership, or anyone able to use a no-login role.
 
     Raises:
         SetupError: Names the roles and what is wrong with them.
@@ -127,39 +135,42 @@ def check_roles(
     if powered:
         names = ", ".join(row[0] for row in powered)
         raise SetupError(f"Roles with a special power: {names}")
-    # The owner's one allowed grant (item 79) is the only membership let through.
+    # The owner's SET-only grant on each no-login role (item 79, widened in M1-23)
+    # is the only kind of membership let through.
     members = connection.execute(
         "SELECT DISTINCT r.rolname FROM pg_auth_members m"
         " JOIN pg_roles r ON r.oid = m.member"
         " JOIN pg_roles d ON d.oid = m.roleid"
         " WHERE r.rolname = ANY(%(roles)s)"
-        " AND NOT (r.rolname = %(owner)s AND d.rolname = %(definer)s"
+        " AND NOT (r.rolname = %(owner)s AND d.rolname = ANY(%(nologin)s)"
         " AND m.set_option AND NOT m.inherit_option)"
         " ORDER BY r.rolname",
-        {"roles": list(roles), "owner": OWNER_ROLE, "definer": DEFINER_ROLE},
+        {"roles": list(roles), "owner": OWNER_ROLE, "nologin": list(NOLOGIN_ROLES)},
     ).fetchall()
     if members:
         names = ", ".join(row[0] for row in members)
         raise SetupError(f"Roles that are members of another role: {names}")
-    if DEFINER_ROLE in roles:
-        users = _roles_that_can_use(connection)
-        if users:
-            names = ", ".join(users)
-            raise SetupError(f"Roles that can use {DEFINER_ROLE}: {names}")
+    for nologin_role in NOLOGIN_ROLES:
+        if nologin_role in roles:
+            users = _roles_that_can_use(connection, nologin_role)
+            if users:
+                names = ", ".join(users)
+                raise SetupError(f"Roles that can use {nologin_role}: {names}")
 
 
-def _roles_that_can_use(connection: psycopg.Connection[TupleRow]) -> list[str]:
-    # Only memberships that give the definer's reach count (item 78): INHERIT or
+def _roles_that_can_use(
+    connection: psycopg.Connection[TupleRow], role: str
+) -> list[str]:
+    # Only memberships that give the role's reach count (item 78): INHERIT or
     # SET. RDS's automatic admin-only row passes, and so does the owner's grant.
     rows = connection.execute(
         "SELECT r.rolname FROM pg_auth_members m"
         " JOIN pg_roles d ON d.oid = m.roleid"
         " JOIN pg_roles r ON r.oid = m.member"
-        " WHERE d.rolname = %(definer)s AND (m.inherit_option OR m.set_option)"
-        " AND NOT (r.rolname = %(owner)s AND d.rolname = %(definer)s"
-        " AND m.set_option AND NOT m.inherit_option)"
+        " WHERE d.rolname = %(role)s AND (m.inherit_option OR m.set_option)"
+        " AND NOT (r.rolname = %(owner)s AND m.set_option AND NOT m.inherit_option)"
         " ORDER BY r.rolname",
-        {"owner": OWNER_ROLE, "definer": DEFINER_ROLE},
+        {"owner": OWNER_ROLE, "role": role},
     ).fetchall()
     return [row[0] for row in rows]
 
@@ -210,7 +221,8 @@ def main() -> None:
         set_database_rights(connection, EXAMPLE_DATABASE, EXAMPLE_DATABASE_ROLES)
     for role in passwords:
         print(f"Role ready: {role}")
-    print(f"Role ready: {DEFINER_ROLE}")
+    for role in NOLOGIN_ROLES:
+        print(f"Role ready: {role}")
     print(f"Databases ready: {settings.name}, {EXAMPLE_DATABASE}")
 
 

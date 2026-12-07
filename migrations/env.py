@@ -1,5 +1,6 @@
 """Alembic's environment: connects through procure_pay.db and builds the schemas."""
 
+import re
 from logging.config import fileConfig
 from typing import Any
 
@@ -10,13 +11,16 @@ from procure_pay import db
 from procure_pay.models import Base
 
 VERSION_SCHEMA = "migrations"
-OWNED_SCHEMAS = {"tasks", "settings"}
+OWNED_SCHEMAS = {"tasks", "settings", "records"}
 LANGGRAPH_TABLES = {
     "checkpoint_migrations",
     "checkpoints",
     "checkpoint_blobs",
     "checkpoint_writes",
 }
+# A records table's monthly or DEFAULT partition, such as events_2026_12 or
+# events_default. models.py describes only the parent (records.events).
+RECORDS_PARTITION = re.compile(r"^[a-z_]+_(\d{4}_\d{2}|default)$")
 
 config = context.config
 if config.config_file_name is not None:
@@ -26,15 +30,19 @@ if config.config_file_name is not None:
 def include_name(name: str | None, type_: str, parent_names: Any) -> bool:
     """Compare only Clearbuy's own schemas and tables when drafting a migration.
 
-    LangGraph's checkpoint tables are made by its own setup (job 4), so
-    autogenerate never offers to change or drop them.
+    LangGraph's checkpoint tables are made by its own setup, run by job 4
+    (LangGraph's checkpoint tables), so autogenerate never offers to change or
+    drop them. The records partitions are made by job 8 (the records schema
+    and table) and, later, M5's monthly job; only their parent is described in
+    models.py, so they are skipped too.
     """
     if type_ == "schema":
         return name in OWNED_SCHEMAS
     if type_ == "table":
-        return not (
-            parent_names.get("schema_name") == "tasks" and name in LANGGRAPH_TABLES
-        )
+        schema = parent_names.get("schema_name")
+        if schema == "tasks" and name in LANGGRAPH_TABLES:
+            return False
+        return not (schema == "records" and RECORDS_PARTITION.match(name or ""))
     return True
 
 

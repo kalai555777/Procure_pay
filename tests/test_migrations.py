@@ -7,6 +7,16 @@ from sqlalchemy import inspect, text
 from procure_pay import db
 
 EXPECTED_TABLES = {
+    # job 8 (the records schema and table): the parent and its 8 partitions
+    "records.events",
+    "records.events_2026_12",
+    "records.events_2027_01",
+    "records.events_2027_02",
+    "records.events_2027_03",
+    "records.events_2027_04",
+    "records.events_2027_05",
+    "records.events_2027_06",
+    "records.events_default",
     "settings.tenants",
     "tasks.checkpoint_blobs",
     "tasks.checkpoint_migrations",
@@ -17,7 +27,7 @@ EXPECTED_TABLES = {
     "tasks.purchases",
     "tasks.tasks",
 }
-HEAD = "9c4e1b7d2a60"
+HEAD = "f9900da07086"
 
 
 def _clearbuy_tables() -> set[str]:
@@ -27,7 +37,7 @@ def _clearbuy_tables() -> set[str]:
         schemas = set(inspector.get_schema_names())
         return {
             f"{schema}.{table}"
-            for schema in ("settings", "tasks")
+            for schema in ("records", "settings", "tasks")
             if schema in schemas
             for table in inspector.get_table_names(schema=schema)
         }
