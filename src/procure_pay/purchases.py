@@ -22,6 +22,10 @@ router = APIRouter(prefix="/v1")
 FIRST_STAGE = "ST1"
 NEW_PURCHASE_STATUS = "in_progress"
 NEW_TASK_STATUS = "queued"
+# The record a new submit leaves (P3): L1, the front door, saved a purchase.
+RECORD_PART = "L1"
+RECORD_OPERATION = "purchase_submitted"
+RECORD_OUTCOME = "ok"
 
 
 class SubmitPurchase(BaseModel):
@@ -87,6 +91,29 @@ def _fixed_tenant_id(session: Session) -> str:
         raise _not_ready()
     tenant_id: str = ids[0]
     return tenant_id
+
+
+def _record_submit(session: Session, task: Task) -> None:
+    # In the same transaction as the purchase and task (Chapter 15.3), through
+    # records.write_event, the only way in, made by job 8 (the records schema
+    # and table). The tenant comes from the badge, never from here.
+    step_id, parent_step_id = tracing.current_step_ids()
+    session.execute(
+        text(
+            "SELECT records.write_event(:part, :operation, :outcome, :trace_id,"
+            " :task_id, :step_id, :parent_step_id, :identity_id)"
+        ),
+        {
+            "part": RECORD_PART,
+            "operation": RECORD_OPERATION,
+            "outcome": RECORD_OUTCOME,
+            "trace_id": task.trace_id,
+            "task_id": task.task_id,
+            "step_id": step_id,
+            "parent_step_id": parent_step_id,
+            "identity_id": task.requester,
+        },
+    )
 
 
 def _reply_for(task: Task) -> SubmitReply:
@@ -160,5 +187,6 @@ def submit_purchase(
         trace_id=trace_id,
     )
     session.add(task)
+    _record_submit(session, task)
     session.commit()
     return _reply_for(task)
