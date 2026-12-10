@@ -8,7 +8,6 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from procure_pay import worker
-from procure_pay.fixed_identity import FIXED_TENANT_NAME
 from procure_pay.graph import thread_id_for
 from procure_pay.models import Claim, Purchase, Task
 from procure_pay.task_updates import COMPLETED
@@ -26,6 +25,7 @@ def test_cb_3105_runs_from_submit_to_checkpoint(
     session_factory: sessionmaker[Session],
     run_graph: RunGraph,
     badge: Badge,
+    seeded: dict[str, str],
 ) -> None:
     reply = seeded_client.post(
         URL, json=BODY, headers={"Idempotency-Key": str(uuid.uuid4())}
@@ -36,11 +36,8 @@ def test_cb_3105_runs_from_submit_to_checkpoint(
 
     assert worker.work_once(session_factory, run_graph, "worker-e2e") is True
 
-    # The seed's KAB ID is random: look it up, then check everything as KAB.
-    kab: str = session.scalars(
-        text("SELECT * FROM tasks.tenant_id_for_name(:name)"),
-        {"name": FIXED_TENANT_NAME},
-    ).one()
+    # The seed's KAB ID is random: take it from the seed, then check as KAB.
+    kab = seeded["KAB Company"]
     badge(session, kab)
     session.expire_all()
     task = session.scalars(select(Task)).one()

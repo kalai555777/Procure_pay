@@ -14,10 +14,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from procure_pay import db, tracing
 from procure_pay.errors import INTERNAL_ERROR_MESSAGE, ClearbuyError
-from procure_pay.fixed_identity import FIXED_REQUESTER_ID, FIXED_TENANT_NAME
+from procure_pay.identity.check import IdentityContext, current_identity
 from procure_pay.models import Purchase, PurchaseCounter, Task
 
-router = APIRouter(prefix="/v1")
+# Every /v1 route needs a valid identity context (item 114); FastAPI runs the
+# check once per request even when a route also asks for it.
+router = APIRouter(prefix="/v1", dependencies=[Depends(current_identity)])
 
 FIRST_STAGE = "ST1"
 NEW_PURCHASE_STATUS = "in_progress"
@@ -76,21 +78,8 @@ def _fingerprint(body: SubmitPurchase) -> str:
 
 def _not_ready() -> ClearbuyError:
     return ClearbuyError(
-        "fixed_tenant_unavailable", "Clearbuy is not ready to take requests yet.", 503
+        "tenant_not_ready", "Clearbuy is not ready to take requests yet.", 503
     )
-
-
-def _fixed_tenant_id(session: Session) -> str:
-    # The stand-in until M1-22: clearbuy_tasks may not read settings.tenants,
-    # so it asks the narrow lookup function, which returns IDs only (item 70).
-    ids = session.scalars(
-        text("SELECT * FROM tasks.tenant_id_for_name(:name)"),
-        {"name": FIXED_TENANT_NAME},
-    ).all()
-    if len(ids) != 1:
-        raise _not_ready()
-    tenant_id: str = ids[0]
-    return tenant_id
 
 
 def _record_submit(session: Session, task: Task) -> None:
@@ -130,11 +119,14 @@ def _reply_for(task: Task) -> SubmitReply:
 def submit_purchase(
     body: SubmitPurchase,
     session: Annotated[Session, Depends(get_session)],
+    identity: Annotated[IdentityContext, Depends(current_identity)],
     idempotency_key: Annotated[str | None, Header()] = None,
 ) -> SubmitReply:
     """Save a new purchase and its first task, or return the original for a repeat."""
     key = _parse_key(idempotency_key)
-    tenant_id = _fixed_tenant_id(session)
+    # From the checked token (items 114 and 122): the tenant and who is asking.
+    tenant_id = identity.tenant_id
+    requester = identity.identity_id
     # Badge on for this transaction: every query below sees only this tenant.
     db.set_tenant(session, tenant_id)
     fingerprint = _fingerprint(body)
@@ -150,7 +142,7 @@ def submit_purchase(
 
     earlier_query = select(Task).where(
         Task.tenant_id == tenant_id,
-        Task.requester == FIXED_REQUESTER_ID,
+        Task.requester == requester,
         Task.idempotency_key == key,
     )
     earlier = session.scalars(earlier_query).one_or_none()
@@ -170,7 +162,7 @@ def submit_purchase(
         Purchase(
             tenant_id=tenant_id,
             purchase_number=purchase_number,
-            requester=FIXED_REQUESTER_ID,
+            requester=requester,
             request_details=body.model_dump(),
             stage=FIRST_STAGE,
             status=NEW_PURCHASE_STATUS,
@@ -180,7 +172,7 @@ def submit_purchase(
         tenant_id=tenant_id,
         task_id=f"{purchase_number}-T01",
         purchase_number=purchase_number,
-        requester=FIXED_REQUESTER_ID,
+        requester=requester,
         status=NEW_TASK_STATUS,
         idempotency_key=key,
         request_fingerprint=fingerprint,

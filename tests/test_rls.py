@@ -20,7 +20,6 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session, sessionmaker
 
 from procure_pay import db, setup_database, worker
-from procure_pay.fixed_identity import FIXED_REQUESTER_ID, FIXED_TENANT_NAME
 from procure_pay.graph import build_graph, run_task, run_task_for_tenant
 from procure_pay.models import Task, Tenant
 from procure_pay.setup_database import (
@@ -83,6 +82,8 @@ TENANT_FOR_NAME = "SELECT * FROM tasks.tenant_id_for_name(%s)"
 BADGE_ON = "SELECT set_config('app.tenant_id', %s, false)"
 RECORD_COUNT = "SELECT count(*) FROM records.events"
 SUBMIT = {"summary": "Renew the Solid design licence for 12 seats"}
+# A made-up requester: these tests are about tenants, not about who asked.
+OTHER_REQUESTER = "0e5f7a21-6c3b-4d8e-9a1f-2b7c4d6e8f10"
 
 
 def _task(tenant_id: str, task_id: str) -> Task:
@@ -90,7 +91,7 @@ def _task(tenant_id: str, task_id: str) -> Task:
         tenant_id=tenant_id,
         task_id=task_id,
         purchase_number=None,
-        requester=FIXED_REQUESTER_ID,
+        requester=OTHER_REQUESTER,
         status="queued",
         trace_id=TRACE_ID,
     )
@@ -265,7 +266,8 @@ def test_only_the_right_roles_may_call_the_functions(
         (DEFINER_ROLE, True, True),
         (OWNER_ROLE, False, True),
         (SETTINGS_ROLE, False, False),
-        (TASKS_ROLE, True, True),
+        # The lookup: job 9 (the lookup function's EXECUTE taken from clearbuy_tasks).
+        (TASKS_ROLE, True, False),
     ]
 
 
@@ -342,7 +344,7 @@ def test_test_co_sees_no_kab_records(
     # owner, the only role that may read records, under each tenant's badge.
     _submit(seeded_client)
     with connect_as(OWNER_ROLE, migrated_database) as connection:
-        kab_id = connection.execute(TENANT_FOR_NAME, (FIXED_TENANT_NAME,)).fetchone()
+        kab_id = connection.execute(TENANT_FOR_NAME, ("KAB Company",)).fetchone()
         test_co_id = connection.execute(TENANT_FOR_NAME, ("Test Co.",)).fetchone()
         assert kab_id is not None and test_co_id is not None
         assert connection.execute(RECORD_COUNT).fetchone() == (0,)

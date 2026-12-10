@@ -10,12 +10,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from procure_pay import seed
-from procure_pay.fixed_identity import FIXED_REQUESTER_ID
+from procure_pay.environments import LOCAL_ENVIRONMENTS
 from procure_pay.models import Purchase, PurchaseCounter, Task, Tenant
 
 type Badge = Callable[[Session, str], None]
 
 TRACE_ID = "0" * 32
+# A made-up requester: these tests are about tenants, not about who asked.
+OTHER_REQUESTER = "0e5f7a21-6c3b-4d8e-9a1f-2b7c4d6e8f10"
 
 
 def _task(tenant_id: str, task_id: str, purchase_number: str | None) -> Task:
@@ -23,7 +25,7 @@ def _task(tenant_id: str, task_id: str, purchase_number: str | None) -> Task:
         tenant_id=tenant_id,
         task_id=task_id,
         purchase_number=purchase_number,
-        requester=FIXED_REQUESTER_ID,
+        requester=OTHER_REQUESTER,
         status="queued",
         trace_id=TRACE_ID,
     )
@@ -105,7 +107,7 @@ def test_task_cannot_point_at_another_tenants_purchase(
         Purchase(
             tenant_id=ids["Test Co."],
             purchase_number="CB-2001",
-            requester=FIXED_REQUESTER_ID,
+            requester=OTHER_REQUESTER,
             request_details=details,
             stage="ST1",
             status="in_progress",
@@ -120,7 +122,7 @@ def test_task_cannot_point_at_another_tenants_purchase(
     owner_session.rollback()
 
 
-@pytest.mark.parametrize("app_env", seed.SEED_ENVIRONMENTS)
+@pytest.mark.parametrize("app_env", sorted(LOCAL_ENVIRONMENTS))
 def test_main_seeds_in_each_allowed_environment(
     app_env: str,
     migrated_database_as_owner: str,
@@ -149,5 +151,5 @@ def test_main_refuses_outside_the_allowed_environments(
         monkeypatch.delenv("APP_ENV", raising=False)
     else:
         monkeypatch.setenv("APP_ENV", app_env)
-    with pytest.raises(seed.SeedError, match="local, ci, test"):
+    with pytest.raises(seed.SeedError, match="ci, local, test"):
         seed.main()

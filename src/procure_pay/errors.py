@@ -21,12 +21,20 @@ FRAMEWORK_ERROR_CODES = {404: "not_found", 405: "method_not_allowed"}
 class ClearbuyError(Exception):
     """A refusal Clearbuy expects: a reason code, a safe message, an HTTP status."""
 
-    def __init__(self, code: str, message: str, status_code: int) -> None:
-        """Keep the reason code, the safe message, and the HTTP status."""
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status_code: int,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """Keep the reason code, the safe message, the status and any headers."""
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
+        # For example WWW-Authenticate on a 401 (CF-113 item 129).
+        self.headers = headers
 
 
 def current_request_id() -> str | None:
@@ -75,7 +83,9 @@ def _handle_clearbuy_error(request: Request, exc: Exception) -> JSONResponse:
         if isinstance(exc, ClearbuyError)
         else ClearbuyError("internal_error", INTERNAL_ERROR_MESSAGE, 500)
     )
-    return error_response(error.code, error.message, error.status_code)
+    return error_response(
+        error.code, error.message, error.status_code, headers=error.headers
+    )
 
 
 def _handle_validation_error(request: Request, exc: Exception) -> JSONResponse:

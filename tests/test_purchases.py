@@ -10,11 +10,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Row, func, select, text
 from sqlalchemy.orm import Session
 
-from procure_pay.fixed_identity import FIXED_REQUESTER_ID, FIXED_TENANT_NAME
 from procure_pay.main import app
-from procure_pay.models import Purchase, PurchaseCounter, Task
+from procure_pay.models import Purchase, PurchaseCounter, Task, Tenant
 
 type Badge = Callable[[Session, str], None]
+type IssueToken = Callable[[str], str]
 
 BODY = {"summary": "Renew the Solid design licence for 12 seats"}
 URL = "/v1/purchases"
@@ -32,17 +32,17 @@ def _headers(key: str | None = None) -> dict[str, str]:
     return {"Idempotency-Key": key or str(uuid.uuid4())}
 
 
-def _wear_kab(session: Session, badge: Badge) -> None:
-    # The seed's KAB ID is random: look it up, then wear its badge to check.
-    kab: str = session.scalars(
-        text("SELECT * FROM tasks.tenant_id_for_name(:name)"),
-        {"name": FIXED_TENANT_NAME},
-    ).one()
-    badge(session, kab)
+def _wear_kab(session: Session, badge: Badge, seeded: dict[str, str]) -> None:
+    # The seed's KAB ID is random: take it from the seed, then wear its badge.
+    badge(session, seeded["KAB Company"])
 
 
 def test_submit_saves_cb_3105_and_its_task(
-    seeded_client: TestClient, session: Session, badge: Badge
+    seeded_client: TestClient,
+    session: Session,
+    badge: Badge,
+    seeded: dict[str, str],
+    arun: str,
 ) -> None:
     reply = seeded_client.post(URL, json=BODY, headers=_headers())
     assert reply.status_code == 202
@@ -50,12 +50,13 @@ def test_submit_saves_cb_3105_and_its_task(
     assert data["purchase_number"] == "CB-3105"
     assert data["task_id"] == "CB-3105-T01"
     assert REQUEST_ID.fullmatch(data["request_id"])
-    _wear_kab(session, badge)
+    _wear_kab(session, badge, seeded)
     session.expire_all()
     purchase = session.scalars(select(Purchase)).one()
     assert purchase.stage == "ST1"
     assert purchase.status == "in_progress"
-    assert purchase.requester == FIXED_REQUESTER_ID
+    # Item 122: the requester is the token's identity, test Arun.
+    assert purchase.requester == arun
     assert purchase.request_details == BODY
     task = session.scalars(select(Task)).one()
     assert task.status == "queued"
@@ -77,14 +78,14 @@ def test_the_next_submit_gets_cb_3106(seeded_client: TestClient) -> None:
 
 
 def test_a_repeat_gets_the_identical_reply(
-    seeded_client: TestClient, session: Session, badge: Badge
+    seeded_client: TestClient, session: Session, badge: Badge, seeded: dict[str, str]
 ) -> None:
     headers = _headers()
     first = seeded_client.post(URL, json=BODY, headers=headers)
     second = seeded_client.post(URL, json=BODY, headers=headers)
     assert second.status_code == 202
     assert second.json() == first.json()
-    _wear_kab(session, badge)
+    _wear_kab(session, badge, seeded)
     session.expire_all()
     assert session.scalar(select(func.count()).select_from(Task)) == 1
 
@@ -114,22 +115,29 @@ def test_a_key_that_is_not_a_uuid_is_refused(seeded_client: TestClient) -> None:
 
 
 def test_other_fields_are_refused_and_nothing_is_saved(
-    seeded_client: TestClient, session: Session, badge: Badge
+    seeded_client: TestClient, session: Session, badge: Badge, seeded: dict[str, str]
 ) -> None:
     sent = {"summary": "A request", "price": 10}
     reply = seeded_client.post(URL, json=sent, headers=_headers())
     assert reply.status_code == 422
     assert reply.json()["error"]["code"] == "request_invalid"
     # With KAB's badge, so "nothing saved" means nothing, not "nothing visible".
-    _wear_kab(session, badge)
+    _wear_kab(session, badge, seeded)
     session.expire_all()
     assert session.scalar(select(func.count()).select_from(Task)) == 0
 
 
-def test_without_kab_the_service_is_not_ready(client: TestClient) -> None:
-    reply = client.post(URL, json=BODY, headers=_headers())
+def test_a_tenant_without_a_counter_is_not_ready(
+    client: TestClient, owner_session: Session, badge: Badge, issue_token: IssueToken
+) -> None:
+    # A real tenant with a valid token, but never seeded, so it has no counter.
+    badge(owner_session, "t-notready01")
+    owner_session.add(Tenant(tenant_id="t-notready01", name="Not Ready Co."))
+    owner_session.commit()
+    headers = {**_headers(), "Authorization": f"Bearer {issue_token('t-notready01')}"}
+    reply = client.post(URL, json=BODY, headers=headers)
     assert reply.status_code == 503
-    assert reply.json()["error"]["code"] == "fixed_tenant_unavailable"
+    assert reply.json()["error"]["code"] == "tenant_not_ready"
 
 
 def _kab_records(owner: Session, badge: Badge) -> tuple[str, list[Row[Any]]]:
@@ -137,14 +145,14 @@ def _kab_records(owner: Session, badge: Badge) -> tuple[str, list[Row[Any]]]:
     # which under FORCE sees only the tenant on its badge, KAB's here.
     kab: str = owner.scalars(
         text("SELECT * FROM tasks.tenant_id_for_name(:name)"),
-        {"name": FIXED_TENANT_NAME},
+        {"name": "KAB Company"},
     ).one()
     badge(owner, kab)
     return kab, list(owner.execute(text(RECORDS)).all())
 
 
 def test_the_submit_leaves_one_record_with_its_ids(
-    seeded_client: TestClient, owner_session: Session, badge: Badge
+    seeded_client: TestClient, owner_session: Session, badge: Badge, arun: str
 ) -> None:
     # Done when (#23): the "purchase submitted" record carries its IDs.
     data = seeded_client.post(URL, json=BODY, headers=_headers()).json()
@@ -159,7 +167,7 @@ def test_the_submit_leaves_one_record_with_its_ids(
     assert STEP_ID.fullmatch(record.step_id)
     assert record.parent_step_id is None or STEP_ID.fullmatch(record.parent_step_id)
     assert (record.identity_id, record.part, record.operation, record.outcome) == (
-        FIXED_REQUESTER_ID,
+        arun,
         "L1",
         "purchase_submitted",
         "ok",
@@ -179,7 +187,7 @@ def test_a_repeat_writes_no_second_record(
 
 
 def test_a_failed_submit_leaves_no_record(
-    seeded_client: TestClient, owner_session: Session, badge: Badge
+    seeded_client: TestClient, owner_session: Session, badge: Badge, arun: str
 ) -> None:
     # CB-3105 is taken, so saving the purchase fails; the record written in the
     # same transaction must be undone with it (Chapter 15.3).
@@ -188,15 +196,17 @@ def test_a_failed_submit_leaves_no_record(
         Purchase(
             tenant_id=kab,
             purchase_number="CB-3105",
-            requester=FIXED_REQUESTER_ID,
+            requester=arun,
             request_details={"summary": "Already here"},
             stage="ST1",
             status="in_progress",
         )
     )
     owner_session.commit()
+    # Its own client, so the failure comes back as a 500; with Arun's token too.
+    token = seeded_client.headers["Authorization"]
     reply = TestClient(app, raise_server_exceptions=False).post(
-        URL, json=BODY, headers=_headers()
+        URL, json=BODY, headers={**_headers(), "Authorization": token}
     )
     assert reply.status_code == 500
     _, rows = _kab_records(owner_session, badge)
