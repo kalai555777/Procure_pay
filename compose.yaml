@@ -4,6 +4,8 @@
 #   docker compose run --rm setup        # roles and Example Co.'s database
 #   docker compose run --rm migrate      # migrations as clearbuy_owner
 #   docker compose run --rm migrate python -m procure_pay.seed
+# A laptop token (item 124): docker compose run --rm token TENANT_ID IDENTITY
+# The key pair lives outside the repository, in ~/.config/clearbuy (item 125).
 
 name: procure-pay
 
@@ -41,6 +43,15 @@ services:
       <<: *app-environment
       DATABASE_USER: clearbuy_tasks
       DATABASE_PASSWORD: ${CLEARBUY_TASKS_PASSWORD:?set CLEARBUY_TASKS_PASSWORD in .env}
+      IDENTITY_PUBLIC_KEY_FILE: /run/clearbuy/identity-public.pem
+    # The public key only: the api checks tokens and can never sign one (item 118).
+    volumes:
+      - type: bind
+        source: ${HOME}/.config/clearbuy/identity-public.pem
+        target: /run/clearbuy/identity-public.pem
+        read_only: true
+        bind:
+          create_host_path: false
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -99,6 +110,27 @@ services:
       db:
         condition: service_healthy
 
+  token:
+    build: .
+    image: procure-pay:dev
+    profiles: [tools]
+    entrypoint: ["python", "-m", "procure_pay.identity.make_token"]
+    environment:
+      <<: *app-environment
+      DATABASE_USER: clearbuy_settings
+      DATABASE_PASSWORD: ${CLEARBUY_SETTINGS_PASSWORD:?set CLEARBUY_SETTINGS_PASSWORD in .env}
+      IDENTITY_PRIVATE_KEY_FILE: /run/clearbuy/identity-private.pem
+    volumes:
+      - type: bind
+        source: ${HOME}/.config/clearbuy
+        target: /run/clearbuy
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      db:
+        condition: service_healthy
+
   tests:
     build: .
     image: procure-pay:dev
@@ -112,6 +144,15 @@ services:
       CLEARBUY_TASKS_PASSWORD: ${CLEARBUY_TASKS_PASSWORD:?set CLEARBUY_TASKS_PASSWORD in .env}
       CLEARBUY_SETTINGS_PASSWORD: ${CLEARBUY_SETTINGS_PASSWORD:?set CLEARBUY_SETTINGS_PASSWORD in .env}
       CLEARBUY_EXAMPLE_PASSWORD: ${CLEARBUY_EXAMPLE_PASSWORD:?set CLEARBUY_EXAMPLE_PASSWORD in .env}
+      IDENTITY_PRIVATE_KEY_FILE: /run/clearbuy/identity-private.pem
+      IDENTITY_PUBLIC_KEY_FILE: /run/clearbuy/identity-public.pem
+    volumes:
+      - type: bind
+        source: ${HOME}/.config/clearbuy
+        target: /run/clearbuy
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       db:
         condition: service_healthy

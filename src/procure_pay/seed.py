@@ -2,7 +2,7 @@
 
 Run with ``python -m procure_pay.seed``. Safe to rerun: it adds only what
 is missing and never changes an existing counter. It refuses to run unless
-``APP_ENV`` is one of ``SEED_ENVIRONMENTS``.
+``APP_ENV`` is in ``LOCAL_ENVIRONMENTS`` (CF-113 item 132).
 """
 
 import os
@@ -13,11 +13,10 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from procure_pay import db
-from procure_pay.fixed_identity import FIXED_TENANT_NAME
+from procure_pay.environments import LOCAL_ENVIRONMENTS
 from procure_pay.models import PurchaseCounter, Tenant
 
-SEED_TENANTS = {FIXED_TENANT_NAME: 3105, "Test Co.": 2001}
-SEED_ENVIRONMENTS = ("local", "ci", "test")
+SEED_TENANTS = {"KAB Company": 3105, "Test Co.": 2001}
 _ID_ALPHABET = string.ascii_lowercase + string.digits
 
 
@@ -60,8 +59,8 @@ def seed(session: Session) -> dict[str, str]:
 def main() -> None:
     """Run the seed against the configured database, only in an allowed APP_ENV."""
     app_env = os.environ.get("APP_ENV")
-    if app_env not in SEED_ENVIRONMENTS:
-        allowed = ", ".join(SEED_ENVIRONMENTS)
+    if app_env not in LOCAL_ENVIRONMENTS:
+        allowed = ", ".join(sorted(LOCAL_ENVIRONMENTS))
         raise SeedError(f"The seed runs only when APP_ENV is one of: {allowed}")
     engine = db.create_app_engine(db.load_settings())
     try:

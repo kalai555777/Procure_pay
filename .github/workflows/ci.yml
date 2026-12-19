@@ -102,6 +102,15 @@ jobs:
             echo "$name=$value" >> .env
           done
 
+      - name: Make this run's identity key pair (CF-113 item 126)
+        run: |
+          key_dir="$HOME/.config/clearbuy"
+          mkdir -p "$key_dir" && chmod 700 "$key_dir"
+          (umask 077; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+            -out "$key_dir/identity-private.pem")
+          openssl pkey -in "$key_dir/identity-private.pem" -pubout \
+            -out "$key_dir/identity-public.pem"
+
       - name: Run the tests through Docker Compose
         # Any other container CI starts through Compose needs -e APP_ENV=ci too.
         run: docker compose run --rm -e APP_ENV=ci -e COVERAGE_FILE=/tmp/.coverage tests pytest

@@ -5,13 +5,15 @@ create each test's database as the superuser with the shared database's gate
 rules, run the migrations as clearbuy_owner, and leave the default login as
 clearbuy_tasks, as the api service and the worker use (M1-17). Tests that touch
 tables directly wear a tenant badge (the badge fixture), because row-level
-security shows nothing without one (M1-18).
+security shows nothing without one (M1-18). Requests to /v1 carry a token from
+the laptop's token maker, issued as clearbuy_settings (M2-02, items 114 and 131).
 """
 
 import functools
 import os
 import uuid
 from collections.abc import Callable, Iterator
+from typing import Protocol
 
 import psycopg
 import pytest
@@ -26,16 +28,27 @@ from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
 
 from procure_pay import db, seed, setup_database
 from procure_pay.graph import run_task_for_tenant
+from procure_pay.identity.make_token import make_token
+from procure_pay.identity.signer import load_private_key
 from procure_pay.main import app
 from procure_pay.models import Purchase, Task, Tenant
 from procure_pay.purchases import get_session
-from procure_pay.setup_database import OWNER_ROLE, TASKS_ROLE
+from procure_pay.setup_database import OWNER_ROLE, SETTINGS_ROLE, TASKS_ROLE
 
 type ConnectAs = Callable[[str, str], psycopg.Connection[TupleRow]]
 type Login = Callable[[str], None]
 type Superuser = tuple[db.DatabaseSettings, str]
 type Badge = Callable[[Session, str], None]
 type RunGraph = Callable[[str, str], None]
+
+
+class IssueToken(Protocol):
+    """Issue a laptop token for a tenant ID, by default for test Arun."""
+
+    def __call__(
+        self, tenant_id: str, identity_id: str = ..., now: int | None = None
+    ) -> str: ...
+
 
 KAB_TEST = "t-kabtest001"
 
@@ -203,6 +216,7 @@ def owner_session(
         engine.dispose()
 
 
+# Test Arun's identity: a test-only constant since fixed_identity.py went (item 130).
 REQUESTER = "6f1c2e9a-3b7d-4e2a-9c5f-0d8b7a1e4c23"
 
 
@@ -256,8 +270,49 @@ def client(migrated_database: str) -> Iterator[TestClient]:
 
 
 @pytest.fixture
-def seeded_client(client: TestClient, owner_session: Session) -> TestClient:
-    seed.seed(owner_session)
+def seeded(owner_session: Session) -> dict[str, str]:
+    # The seed's tenants, name to ID: their IDs are random, so tests ask here.
+    return seed.seed(owner_session)
+
+
+@pytest.fixture
+def issue_token(
+    migrated_database: str, superuser: Superuser, role_passwords: dict[str, str]
+) -> Iterator[IssueToken]:
+    # The token maker as the token service runs it: L2's own login (item 124).
+    settings, _ = superuser
+    engine = create_engine(
+        URL.create(
+            drivername="postgresql+psycopg",
+            username=SETTINGS_ROLE,
+            password=role_passwords[SETTINGS_ROLE],
+            host=settings.host,
+            port=settings.port,
+            database=migrated_database,
+        )
+    )
+    factory = db.create_session_factory(engine)
+
+    def issue(
+        tenant_id: str, identity_id: str = REQUESTER, now: int | None = None
+    ) -> str:
+        with factory() as settings_session:
+            key = load_private_key()
+            return make_token(settings_session, tenant_id, identity_id, key, now)
+
+    try:
+        yield issue
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def seeded_client(
+    client: TestClient, seeded: dict[str, str], issue_token: IssueToken
+) -> TestClient:
+    # Every request from this client carries test Arun's KAB token (item 122).
+    token = issue_token(seeded["KAB Company"])
+    client.headers["Authorization"] = f"Bearer {token}"
     return client
 
 
@@ -280,3 +335,9 @@ def run_graph(migrated_database: str) -> Iterator[RunGraph]:
         yield functools.partial(run_task_for_tenant, pool)
     finally:
         pool.close()
+
+
+@pytest.fixture
+def arun() -> str:
+    # Test Arun's identity, for tests that check who a purchase belongs to.
+    return REQUESTER
