@@ -37,11 +37,39 @@ jobs:
       - name: mypy
         run: uv run --frozen mypy
 
+      - name: orjson ignore review date (M2-37, CF-113 item 136)
+        run: |
+          REVIEW_BY=2027-01-02
+          today="${TODAY:-$(date +%F)}"
+          if [[ "$today" > "$REVIEW_BY" ]]; then
+            echo "The orjson ignore (M2-37) is past its review date" >&2
+            echo "$REVIEW_BY: bring it to the main thread." >&2
+            exit 1
+          fi
+
+      - name: No orjson import in our code (M2-37, CF-113 item 137)
+        run: |
+          orjson_import='^\s*(from\s+orjson\b|import\s+.*\borjson\b)'
+          if grep -rnE "$orjson_import" src/procure_pay/; then
+            echo "src/procure_pay imports orjson: not allowed (M2-37)" >&2
+            exit 1
+          fi
+
       - name: Export the locked dependencies for pip-audit
         run: uv export --frozen --format requirements-txt --no-emit-project -o "$RUNNER_TEMP/requirements-audit.txt"
 
       - name: pip-audit (known vulnerabilities in the locked dependencies)
-        run: uv run --frozen pip-audit --disable-pip -r "$RUNNER_TEMP/requirements-audit.txt"
+        run: |
+          # Exactly four IDs, CF-113 item 135; never add another here.
+          # orjson 3.13.0 has no fixed release (M2-37).
+          orjson_ignores=(
+            --ignore-vuln PYSEC-2026-4403  # M2-37, review 2027-01-02
+            --ignore-vuln PYSEC-2026-4404  # M2-37, review 2027-01-02
+            --ignore-vuln PYSEC-2026-4405  # M2-37, review 2027-01-02
+            --ignore-vuln PYSEC-2026-4406  # M2-37, review 2027-01-02
+          )
+          uv run --frozen pip-audit --disable-pip \
+            -r "$RUNNER_TEMP/requirements-audit.txt" "${orjson_ignores[@]}"
 
       - name: Secrets in the whole history (gitleaks)
         run: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git --redact --verbose /repo
