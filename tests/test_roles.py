@@ -87,12 +87,13 @@ SCHEMA_CASES = [
 ]
 
 OWN_SCHEMA = {TASKS_ROLE: "tasks", SETTINGS_ROLE: "settings"}
-# Since M1-18 (item 70) no role has table rights outside its own schema. The one
-# door (item 93): clearbuy_tasks may use records only to call records.write_event.
+# Since M1-18 (item 70) no role has table rights outside its own schema. The
+# doors (items 93, 154): clearbuy_tasks and clearbuy_settings may use records
+# only to call records.write_event.
 TABLES_OUTSIDE: dict[str, list[tuple[str, ...]]] = {TASKS_ROLE: [], SETTINGS_ROLE: []}
 DOORS_OUTSIDE: dict[str, list[tuple[str, ...]]] = {
     TASKS_ROLE: [("records",)],
-    SETTINGS_ROLE: [],
+    SETTINGS_ROLE: [("records",)],
 }
 
 TABLE_RIGHTS_OUTSIDE = (

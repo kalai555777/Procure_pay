@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
 from procure_pay import db, seed, setup_database
 from procure_pay.graph import run_task_for_tenant
 from procure_pay.identity.make_token import make_token
+from procure_pay.identity.permissions import get_settings_factory
 from procure_pay.identity.signer import load_private_key
 from procure_pay.main import app
 from procure_pay.models import Purchase, Task, Tenant
@@ -253,7 +254,26 @@ def queued_task(session: Session, owner_session: Session, badge: Badge) -> Task:
 
 
 @pytest.fixture
-def client(migrated_database: str) -> Iterator[TestClient]:
+def settings_factory(
+    migrated_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    role_passwords: dict[str, str],
+) -> Iterator[sessionmaker[Session]]:
+    # L2's real pool (1-second limits), as clearbuy_settings, on this
+    # test's database (CF-113 items 144, 164).
+    monkeypatch.setenv("SETTINGS_DATABASE_USER", SETTINGS_ROLE)
+    monkeypatch.setenv("SETTINGS_DATABASE_PASSWORD", role_passwords[SETTINGS_ROLE])
+    engine = db.create_settings_engine(db.load_settings(db.SETTINGS_LOGIN.user))
+    try:
+        yield db.create_session_factory(engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def client(
+    migrated_database: str, settings_factory: sessionmaker[Session]
+) -> Iterator[TestClient]:
     engine = db.create_app_engine(db.load_settings())
     factory = db.create_session_factory(engine)
 
@@ -262,6 +282,7 @@ def client(migrated_database: str) -> Iterator[TestClient]:
             yield request_session
 
     app.dependency_overrides[get_session] = _test_session
+    app.dependency_overrides[get_settings_factory] = lambda: settings_factory
     try:
         yield TestClient(app)
     finally:
@@ -335,6 +356,12 @@ def run_graph(migrated_database: str) -> Iterator[RunGraph]:
         yield functools.partial(run_task_for_tenant, pool)
     finally:
         pool.close()
+
+
+@pytest.fixture
+def administrator() -> str:
+    # The seed's first administrator of each tenant (item 150).
+    return seed.SEED_ADMINISTRATOR
 
 
 @pytest.fixture

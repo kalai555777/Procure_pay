@@ -43,6 +43,9 @@ services:
       <<: *app-environment
       DATABASE_USER: clearbuy_tasks
       DATABASE_PASSWORD: ${CLEARBUY_TASKS_PASSWORD:?set CLEARBUY_TASKS_PASSWORD in .env}
+      # L2's own login, for its pool (CF-113 item 144).
+      SETTINGS_DATABASE_USER: clearbuy_settings
+      SETTINGS_DATABASE_PASSWORD: ${CLEARBUY_SETTINGS_PASSWORD:?set CLEARBUY_SETTINGS_PASSWORD in .env}
       IDENTITY_PUBLIC_KEY_FILE: /run/clearbuy/identity-public.pem
     # The public key only: the api checks tokens and can never sign one (item 118).
     volumes:
@@ -76,6 +79,9 @@ services:
       <<: *app-environment
       DATABASE_USER: clearbuy_tasks
       DATABASE_PASSWORD: ${CLEARBUY_TASKS_PASSWORD:?set CLEARBUY_TASKS_PASSWORD in .env}
+      # L2's own login, for its pool (CF-113 item 144).
+      SETTINGS_DATABASE_USER: clearbuy_settings
+      SETTINGS_DATABASE_PASSWORD: ${CLEARBUY_SETTINGS_PASSWORD:?set CLEARBUY_SETTINGS_PASSWORD in .env}
     depends_on:
       db:
         condition: service_healthy

@@ -17,6 +17,8 @@ EXPECTED_TABLES = {
     "records.events_2027_05",
     "records.events_2027_06",
     "records.events_default",
+    # job 10 (the role assignments table)
+    "settings.role_assignments",
     "settings.tenants",
     "tasks.checkpoint_blobs",
     "tasks.checkpoint_migrations",
@@ -27,7 +29,7 @@ EXPECTED_TABLES = {
     "tasks.purchases",
     "tasks.tasks",
 }
-HEAD = "dff425e0eaf6"
+HEAD = "6a947c39c682"
 
 
 def _clearbuy_tables() -> set[str]:

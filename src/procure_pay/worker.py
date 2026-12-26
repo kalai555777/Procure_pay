@@ -26,6 +26,7 @@ from procure_pay.claims import (
     worker_identity,
 )
 from procure_pay.graph import run_task_for_tenant
+from procure_pay.policy import load_policy
 
 logger = logging.getLogger("procure_pay.worker")
 
@@ -125,6 +126,8 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # Checked before anything starts: a bad policy stops the worker (item 159).
+    load_policy()
     stop = threading.Event()
 
     def handle_stop(signum: int, frame: FrameType | None) -> None:
@@ -135,6 +138,11 @@ def main() -> None:
     settings = db.load_settings()
     engine = db.create_app_engine(settings)
     pool = db.create_checkpoint_pool(settings)
+    # L2's own pool, as clearbuy_settings (item 153); it opens connections only
+    # when used, and per-task checks come with M2-08 and M3.
+    settings_engine = db.create_settings_engine(
+        db.load_settings(db.SETTINGS_LOGIN.user)
+    )
     pool.open(wait=True, timeout=30)
     try:
         # No graph is built here: each task gets its own connection and tenant.
@@ -145,6 +153,7 @@ def main() -> None:
         run(stop, work)
     finally:
         pool.close()
+        settings_engine.dispose()
         engine.dispose()
 
 
