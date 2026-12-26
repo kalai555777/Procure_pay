@@ -164,3 +164,21 @@ class Event(Base):
     part: Mapped[str] = mapped_column(String(8))
     operation: Mapped[str] = mapped_column(String(64))
     outcome: Mapped[str] = mapped_column(String(16))
+
+
+class RoleAssignment(Base):
+    """One person's Clearbuy role at one tenant (L2, items 148 and 158)."""
+
+    __tablename__ = "role_assignments"
+    __table_args__ = {"schema": "settings"}
+
+    tenant_id: Mapped[str] = mapped_column(
+        String(12), ForeignKey(TENANT_FK, ondelete="RESTRICT"), primary_key=True
+    )
+    identity_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # A role ID from roles.toml; no database check, so the file stays the list.
+    role: Mapped[str] = mapped_column(String(32), primary_key=True)
+    assigned_by: Mapped[str] = mapped_column(String(64))
+    assigned_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

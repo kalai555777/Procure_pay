@@ -1,0 +1,9 @@
+# Standing delegations (Clearbuy 9.10, AD-077). The one job: "while I am
+# away, pass my waiting ST1 approvals to my backup approver". Both roles
+# must be defined in roles.toml; the 30-day ceiling is checked in code
+# (item 158). M2-16 builds it; this file only names it.
+
+[pass_waiting_st1_approvals_to_backup_approver]
+from_role = "manager"
+to_role = "backup_approver"
+max_days = 30

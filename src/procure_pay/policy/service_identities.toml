@@ -1,0 +1,24 @@
+# Each tenant's service identities (Clearbuy 9.10, AD-076; item 156).
+# Each action is one "It may" entry of 9.10, in 9.10's own words. The
+# responsible role must be defined in roles.toml (item 158). M2-16 builds
+# their identities; this file only names them.
+
+[email_intake]
+responsible_role = "procurement"
+actions = [
+    "read_the_tenants_purchases",
+    "attach_emails_to_tasks_or_to_the_unmatched_list",
+]
+
+[chaser]
+responsible_role = "procurement"
+actions = [
+    "send_reminders_for_the_tenants_tasks",
+]
+
+[renewal_checker]
+responsible_role = "procurement"
+actions = [
+    "read_the_tenants_subscriptions",
+    "start_renewal_tasks",
+]

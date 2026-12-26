@@ -1,4 +1,4 @@
-"""Seed the test tenants and their purchase counters (local, ci, and test only).
+"""Seed the test tenants, their counters and administrators (local, ci, test only).
 
 Run with ``python -m procure_pay.seed``. Safe to rerun: it adds only what
 is missing and never changes an existing counter. It refuses to run unless
@@ -14,9 +14,14 @@ from sqlalchemy.orm import Session
 
 from procure_pay import db
 from procure_pay.environments import LOCAL_ENVIRONMENTS
-from procure_pay.models import PurchaseCounter, Tenant
+from procure_pay.models import PurchaseCounter, RoleAssignment, Tenant
+from procure_pay.role_assignments import ADMINISTRATOR
 
 SEED_TENANTS = {"KAB Company": 3105, "Test Co.": 2001}
+# Each seeded tenant's first administrator: a made-up, test-only identity (item
+# 150). A real tenant's first administrator comes from M6's set-up command.
+SEED_ADMINISTRATOR = "a7d3c9e2-5b14-4f6a-8e21-3c9b0d7f4a18"
+SEED_ASSIGNED_BY = "seed"
 _ID_ALPHABET = string.ascii_lowercase + string.digits
 
 
@@ -49,6 +54,16 @@ def seed(session: Session) -> dict[str, str]:
             session.flush()
         if session.get(PurchaseCounter, tenant_id) is None:
             session.add(PurchaseCounter(tenant_id=tenant_id, next_number=first_number))
+        key = (tenant_id, SEED_ADMINISTRATOR, ADMINISTRATOR)
+        if session.get(RoleAssignment, key) is None:
+            session.add(
+                RoleAssignment(
+                    tenant_id=tenant_id,
+                    identity_id=SEED_ADMINISTRATOR,
+                    role=ADMINISTRATOR,
+                    assigned_by=SEED_ASSIGNED_BY,
+                )
+            )
         # Write this tenant's rows now, before the badge changes to the next one.
         session.flush()
         seeded[name] = tenant_id

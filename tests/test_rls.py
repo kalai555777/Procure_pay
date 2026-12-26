@@ -290,10 +290,10 @@ def _submit(client: TestClient) -> None:
     assert reply.status_code == 202
 
 
-def test_only_clearbuy_tasks_may_call_write_event(
+def test_only_tasks_and_settings_may_call_write_event(
     migrated_database: str, superuser: Superuser, connect_as: ConnectAs
 ) -> None:
-    # Item 93: the one door into records; clearbuy_records owns it.
+    # Items 93 and 154: the doors into records; clearbuy_records owns it.
     settings, _ = superuser
     roles = [DEFINER_ROLE, OWNER_ROLE, RECORDS_ROLE, SETTINGS_ROLE, TASKS_ROLE]
     with connect_as(settings.user, migrated_database) as connection:
@@ -302,7 +302,7 @@ def test_only_clearbuy_tasks_may_call_write_event(
         (DEFINER_ROLE, False),
         (OWNER_ROLE, False),
         (RECORDS_ROLE, True),
-        (SETTINGS_ROLE, False),
+        (SETTINGS_ROLE, True),
         (TASKS_ROLE, True),
     ]
 

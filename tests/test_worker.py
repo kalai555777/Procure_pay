@@ -132,7 +132,9 @@ def test_run_counts_the_tasks_it_handles() -> None:
     assert worker.run(stop, lambda: next(results, False), poll_seconds=0.01) == 2
 
 
-@pytest.mark.usefixtures("restore_signal_handlers", "migrated_database")
+@pytest.mark.usefixtures(
+    "restore_signal_handlers", "migrated_database", "settings_factory"
+)
 def test_main_stops_cleanly_on_sigterm() -> None:
     threading.Timer(0.5, signal.raise_signal, args=(signal.SIGTERM,)).start()
     worker.main()
