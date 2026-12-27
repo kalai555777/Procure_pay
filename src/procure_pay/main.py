@@ -7,6 +7,7 @@ from procure_pay.errors import install_error_handlers
 from procure_pay.policy import load_policy
 from procure_pay.purchases import router as purchases_router
 from procure_pay.role_assignments import router as role_assignments_router
+from procure_pay.task_routes import router as task_router
 from procure_pay.tracing import setup_tracing
 
 setup_tracing()
@@ -17,6 +18,7 @@ app.state.policy = load_policy()
 install_error_handlers(app)
 app.include_router(purchases_router)
 app.include_router(role_assignments_router)
+app.include_router(task_router)
 FastAPIInstrumentor.instrument_app(app)
 
 

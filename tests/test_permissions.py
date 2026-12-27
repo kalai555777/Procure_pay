@@ -85,11 +85,12 @@ def test_a_person_without_the_action_is_refused(
 def test_roles_are_read_under_the_tenant_badge(
     settings_factory: sessionmaker[Session], seeded: dict[str, str]
 ) -> None:
-    # Both seeded tenants have an administrator row; KAB's badge shows one.
+    # Both seeded tenants have role rows; KAB's badge shows only KAB's two:
+    # its administrator and test Arun as requester (item 178).
     with settings_factory() as session:
         db.set_tenant(session, seeded["KAB Company"])
         tenants = session.scalars(select(RoleAssignment.tenant_id)).all()
-    assert tenants == [seeded["KAB Company"]]
+    assert tenants == [seeded["KAB Company"]] * 2
 
 
 def test_the_check_retries_once_then_answers_no(
@@ -133,6 +134,72 @@ def test_one_failed_attempt_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     assert permissions.is_allowed(
         _stand_in_factory(), load_policy(), _person("t-kabtest001", "a"), "set_roles"
     )
+
+
+@pytest.mark.parametrize(
+    ("roles", "scopes"),
+    [
+        (["requester"], {"their_own_requests"}),
+        (["requester", "procurement"], {"their_own_requests", "all_purchases"}),
+        (["manager", "requester"], {"their_own_requests"}),
+    ],
+    ids=["requester", "requester and procurement", "manager and requester"],
+)
+def test_ensure_can_see_returns_the_scopes_that_have_a_filter(
+    monkeypatch: pytest.MonkeyPatch, roles: list[str], scopes: set[str]
+) -> None:
+    monkeypatch.setattr(permissions, "roles_of", lambda session, tenant, who: roles)
+    seen = permissions.ensure_can_see(
+        _stand_in_factory(), load_policy(), _person("t-kabtest001", "a")
+    )
+    assert seen == scopes
+
+
+@pytest.mark.parametrize(
+    "roles",
+    [[], ["tenant_administrator"], ["manager"]],
+    ids=["no role", "administrator only", "manager only"],
+)
+def test_ensure_can_see_refuses_someone_who_sees_no_purchases(
+    monkeypatch: pytest.MonkeyPatch, roles: list[str]
+) -> None:
+    # A manager's team scope has no filter yet, so it counts as none (174).
+    monkeypatch.setattr(permissions, "roles_of", lambda session, tenant, who: roles)
+    with pytest.raises(ClearbuyError) as refused:
+        permissions.ensure_can_see(
+            _stand_in_factory(), load_policy(), _person("t-kabtest001", "a")
+        )
+    assert (refused.value.code, refused.value.status_code) == (
+        "permission_denied",
+        403,
+    )
+
+
+def test_ensure_can_see_retries_once_then_answers_no(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def failing(session: Session, tenant_id: str, identity_id: str) -> list[str]:
+        calls.append(identity_id)
+        raise OperationalError("SELECT 1", {}, Exception("canceled"))
+
+    monkeypatch.setattr(permissions, "roles_of", failing)
+    with pytest.raises(ClearbuyError) as refused:
+        permissions.ensure_can_see(
+            _stand_in_factory(), load_policy(), _person("t-kabtest001", "a")
+        )
+    assert len(calls) == 2
+    assert refused.value.code == "permission_check_failed"
+
+
+def test_test_arun_sees_his_own_requests_through_the_seeded_row(
+    settings_factory: sessionmaker[Session], seeded: dict[str, str], arun: str
+) -> None:
+    # The real register, through L2's real pool (items 176, 178).
+    arun_at_kab = _person(seeded["KAB Company"], arun)
+    seen = permissions.ensure_can_see(settings_factory, load_policy(), arun_at_kab)
+    assert seen == {"their_own_requests"}
 
 
 def test_an_undefined_action_fails_before_any_database_work(

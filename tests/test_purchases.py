@@ -1,4 +1,4 @@
-"""Tests for POST /v1/purchases (CB-3105)."""
+"""Tests for the purchase routes: submit, read one, and search (CB-3105)."""
 
 import re
 import uuid
@@ -11,10 +11,10 @@ from sqlalchemy import Row, func, select, text
 from sqlalchemy.orm import Session
 
 from procure_pay.main import app
-from procure_pay.models import Purchase, PurchaseCounter, Task, Tenant
+from procure_pay.models import Purchase, PurchaseCounter, RoleAssignment, Task, Tenant
 
 type Badge = Callable[[Session, str], None]
-type IssueToken = Callable[[str], str]
+type IssueToken = Callable[..., str]
 
 BODY = {"summary": "Renew the Solid design licence for 12 seats"}
 URL = "/v1/purchases"
@@ -30,6 +30,28 @@ RECORDS = (
 
 def _headers(key: str | None = None) -> dict[str, str]:
     return {"Idempotency-Key": key or str(uuid.uuid4())}
+
+
+def _grant(
+    owner: Session, badge: Badge, tenant_id: str, identity_id: str, role: str
+) -> None:
+    # A role assignment written as clearbuy_owner under the tenant's badge, as
+    # the seed writes its rows; the routes are not what these tests are about.
+    badge(owner, tenant_id)
+    owner.add(
+        RoleAssignment(
+            tenant_id=tenant_id, identity_id=identity_id, role=role, assigned_by="test"
+        )
+    )
+    owner.commit()
+
+
+def _as(issue_token: IssueToken, tenant_id: str, identity_id: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {issue_token(tenant_id, identity_id)}"}
+
+
+def _code(reply: Any) -> tuple[int, str]:
+    return reply.status_code, reply.json()["error"]["code"]
 
 
 def _wear_kab(session: Session, badge: Badge, seeded: dict[str, str]) -> None:
@@ -128,12 +150,19 @@ def test_other_fields_are_refused_and_nothing_is_saved(
 
 
 def test_a_tenant_without_a_counter_is_not_ready(
-    client: TestClient, owner_session: Session, badge: Badge, issue_token: IssueToken
+    client: TestClient,
+    owner_session: Session,
+    badge: Badge,
+    issue_token: IssueToken,
+    arun: str,
 ) -> None:
     # A real tenant with a valid token, but never seeded, so it has no counter.
+    # Test Arun is its requester, so the permission check lets him through to
+    # the counter (item 157).
     badge(owner_session, "t-notready01")
     owner_session.add(Tenant(tenant_id="t-notready01", name="Not Ready Co."))
-    owner_session.commit()
+    owner_session.flush()
+    _grant(owner_session, badge, "t-notready01", arun, "requester")
     headers = {**_headers(), "Authorization": f"Bearer {issue_token('t-notready01')}"}
     reply = client.post(URL, json=BODY, headers=headers)
     assert reply.status_code == 503
@@ -212,3 +241,159 @@ def test_a_failed_submit_leaves_no_record(
     _, rows = _kab_records(owner_session, badge)
     assert rows == []
     assert owner_session.scalar(select(func.count()).select_from(Task)) == 0
+
+
+def test_a_person_without_request_cannot_submit(
+    client: TestClient,
+    seeded: dict[str, str],
+    issue_token: IssueToken,
+    session: Session,
+    badge: Badge,
+) -> None:
+    # Submit's refused case (items 157, 172): Meera holds no role at KAB.
+    headers = {**_headers(), **_as(issue_token, seeded["KAB Company"], "meera")}
+    assert _code(client.post(URL, json=BODY, headers=headers)) == (
+        403,
+        "permission_denied",
+    )
+    _wear_kab(session, badge, seeded)
+    assert session.scalar(select(func.count()).select_from(Purchase)) == 0
+
+
+def test_arun_reads_cb_3105(seeded_client: TestClient, arun: str) -> None:
+    # Done when (#34): Arun reads CB-3105, with no keys or IDs in the reply.
+    seeded_client.post(URL, json=BODY, headers=_headers())
+    reply = seeded_client.get(f"{URL}/CB-3105")
+    assert reply.status_code == 200
+    data = reply.json()
+    assert set(data) == {
+        "purchase_number",
+        "stage",
+        "status",
+        "summary",
+        "requester",
+        "created_at",
+    }
+    assert (data["purchase_number"], data["stage"], data["status"]) == (
+        "CB-3105",
+        "ST1",
+        "in_progress",
+    )
+    assert (data["summary"], data["requester"]) == (BODY["summary"], arun)
+
+
+def test_a_person_without_a_seeing_role_is_refused(
+    seeded_client: TestClient,
+    client: TestClient,
+    seeded: dict[str, str],
+    issue_token: IssueToken,
+    owner_session: Session,
+    badge: Badge,
+    administrator: str,
+) -> None:
+    # Done when (#34), and item 175: no purchase-seeing scope at all is 403.
+    # A manager only has a team scope with no filter yet, so also 403 (174).
+    seeded_client.post(URL, json=BODY, headers=_headers())
+    kab = seeded["KAB Company"]
+    _grant(owner_session, badge, kab, "mona", "manager")
+    for who in ("meera", administrator, "mona"):
+        headers = _as(issue_token, kab, who)
+        assert _code(client.get(f"{URL}/CB-3105", headers=headers)) == (
+            403,
+            "permission_denied",
+        )
+        assert _code(client.get(URL, headers=headers)) == (403, "permission_denied")
+
+
+def test_someone_elses_purchase_is_the_same_404_as_a_missing_one(
+    seeded_client: TestClient,
+    client: TestClient,
+    seeded: dict[str, str],
+    issue_token: IssueToken,
+    owner_session: Session,
+    badge: Badge,
+) -> None:
+    # L2-R18: Bob, another KAB requester, can't tell them apart (item 175).
+    seeded_client.post(URL, json=BODY, headers=_headers())
+    kab = seeded["KAB Company"]
+    _grant(owner_session, badge, kab, "bob", "requester")
+    bob = _as(issue_token, kab, "bob")
+    theirs = client.get(f"{URL}/CB-3105", headers=bob)
+    missing = client.get(f"{URL}/CB-9999", headers=bob)
+    assert _code(theirs) == _code(missing) == (404, "purchase_not_found")
+    assert client.get(URL, headers=bob).json() == {"purchases": []}
+
+
+def test_procurement_sees_all_and_a_requester_only_their_own(
+    seeded_client: TestClient,
+    client: TestClient,
+    seeded: dict[str, str],
+    issue_token: IssueToken,
+    owner_session: Session,
+    badge: Badge,
+    arun: str,
+) -> None:
+    kab = seeded["KAB Company"]
+    _grant(owner_session, badge, kab, "bob", "requester")
+    _grant(owner_session, badge, kab, "pat", "procurement")
+    seeded_client.post(URL, json=BODY, headers=_headers())
+    bob = {**_headers(), **_as(issue_token, kab, "bob")}
+    assert client.post(URL, json={"summary": "Zoom"}, headers=bob).status_code == 202
+    pat = _as(issue_token, kab, "pat")
+
+    def numbers(reply: Any) -> list[str]:
+        return [p["purchase_number"] for p in reply.json()["purchases"]]
+
+    # Newest first (item 180); procurement sees the tenant's whole list.
+    assert numbers(client.get(URL, headers=pat)) == ["CB-3106", "CB-3105"]
+    assert client.get(f"{URL}/CB-3105", headers=pat).json()["requester"] == arun
+    assert numbers(client.get(URL, params={"limit": 1}, headers=pat)) == ["CB-3106"]
+    assert numbers(client.get(URL, params={"status": "in_progress"}, headers=pat)) == [
+        "CB-3106",
+        "CB-3105",
+    ]
+    assert numbers(client.get(URL, params={"mine": "true"}, headers=pat)) == []
+    # A requester sees only their own, with or without "mine".
+    assert numbers(seeded_client.get(URL)) == ["CB-3105"]
+    assert numbers(seeded_client.get(URL, params={"mine": "true"})) == ["CB-3105"]
+
+
+def test_test_co_sees_no_kab_purchase(
+    seeded_client: TestClient,
+    client: TestClient,
+    seeded: dict[str, str],
+    issue_token: IssueToken,
+    owner_session: Session,
+    badge: Badge,
+) -> None:
+    # Done when (#34): even procurement at Test Co. sees nothing of KAB's.
+    seeded_client.post(URL, json=BODY, headers=_headers())
+    test_co = seeded["Test Co."]
+    _grant(owner_session, badge, test_co, "tia", "procurement")
+    tia = _as(issue_token, test_co, "tia")
+    assert _code(client.get(f"{URL}/CB-3105", headers=tia)) == (
+        404,
+        "purchase_not_found",
+    )
+    assert client.get(URL, headers=tia).json() == {"purchases": []}
+
+
+def test_a_bad_search_is_422_even_before_the_permission_check(
+    seeded_client: TestClient,
+    client: TestClient,
+    seeded: dict[str, str],
+    issue_token: IssueToken,
+) -> None:
+    # Item 180's 422s; item 172's order puts them before the 403.
+    bad: list[dict[str, str | int]] = [
+        {"colour": "red"},
+        {"status": "closed"},
+        {"limit": 101},
+        {"limit": 0},
+    ]
+    for params in bad:
+        assert _code(seeded_client.get(URL, params=params)) == (422, "request_invalid")
+    nobody = _as(issue_token, seeded["KAB Company"], "meera")
+    reply = client.get(URL, params={"colour": "red"}, headers=nobody)
+    assert _code(reply) == (422, "request_invalid")
+    assert _code(seeded_client.get(f"{URL}/{'X' * 21}")) == (422, "request_invalid")

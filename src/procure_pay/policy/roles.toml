@@ -1,7 +1,8 @@
 # The people roles a tenant assigns (Clearbuy 5.4; CF-113 items 147, 156).
 # This file is the one list of roles: every other file and every row in
 # settings.role_assignments names a role defined here (items 148, 158).
-# Each action is one "Can do" entry of 5.4, in 5.4's own words.
+# Each action is one "Can do" entry of 5.4, in 5.4's own words; each "sees"
+# value is one "Can see" entry of 5.4 that has a filter in code (item 173).
 
 [requester]
 actions = [
@@ -10,17 +11,20 @@ actions = [
     "confirm_delivery",
     "cancel",
 ]
+sees = ["their_own_requests"]
 
 [manager]
 actions = [
     "approve_or_reject_requests",
     "delegate_approvals_while_away",
 ]
+sees = ["their_teams_requests"]
 
 [backup_approver]
 actions = [
     "approve_when_the_manager_is_away",
 ]
+sees = []
 
 [procurement]
 actions = [
@@ -32,22 +36,26 @@ actions = [
     "resolve_unknown_purchase_order_outcomes",
     "assign_unmatched_emails",
 ]
+sees = ["all_purchases"]
 
 [security_reviewer]
 actions = [
     "approve_or_reject_a_vendor_on_security",
 ]
+sees = []
 
 [legal_reviewer]
 actions = [
     "approve_or_reject_contract_terms",
 ]
+sees = []
 
 [accounts_payable]
 actions = [
     "approve_invoice_differences",
     "approve_payment_approval_requests",
 ]
+sees = []
 
 [tenant_administrator]
 actions = [
@@ -55,3 +63,4 @@ actions = [
     "place_legal_holds",
     "grant_support_access",
 ]
+sees = []

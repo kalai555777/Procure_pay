@@ -1,4 +1,4 @@
-"""L2's permission check: may this person do this action? (Clearbuy 9.9).
+"""L2's permission check: may this person do this, or see this? (Clearbuy 9.9).
 
 The roles a person holds come from settings.role_assignments, read live
 through L2's own pool as clearbuy_settings (CF-113 items 115, 144, 164); what
@@ -18,10 +18,14 @@ from procure_pay import db
 from procure_pay.errors import ClearbuyError
 from procure_pay.identity.check import IdentityContext
 from procure_pay.models import RoleAssignment
-from procure_pay.policy import Policy
+from procure_pay.policy import ALL_PURCHASES, THEIR_OWN_REQUESTS, Policy
 
 # One try and one retry, each with 1 second (AD-079, item 152).
 ATTEMPTS = 2
+# The seeing scopes whose purchase filter exists today. their_teams_requests
+# waits for a purchase's team, so someone who is only a manager sees nothing
+# and gets 403 (item 174).
+FILTERED_SCOPES = frozenset({THEIR_OWN_REQUESTS, ALL_PURCHASES})
 
 
 @functools.cache
@@ -48,6 +52,29 @@ def roles_of(session: Session, tenant_id: str, identity_id: str) -> list[str]:
     )
 
 
+def _read_roles(factory: sessionmaker[Session], identity: IdentityContext) -> list[str]:
+    """The person's Clearbuy roles, with one retry; refuse if neither finishes."""
+    for _ in range(ATTEMPTS):
+        try:
+            with factory() as session:
+                return roles_of(session, identity.tenant_id, identity.identity_id)
+        except OperationalError, PoolTimeoutError:
+            # A statement past 1 second (QueryCanceled), a lost connection, or
+            # no free connection within 1 second: try once more (item 152).
+            continue
+    raise ClearbuyError(
+        "permission_check_failed",
+        "The permission check could not finish. Try again.",
+        403,
+    )
+
+
+def _denied() -> ClearbuyError:
+    return ClearbuyError(
+        "permission_denied", "You do not have permission to do this.", 403
+    )
+
+
 def is_allowed(
     factory: sessionmaker[Session],
     policy: Policy,
@@ -57,20 +84,7 @@ def is_allowed(
     """Whether the person may do the action; refuse if the check cannot finish."""
     # Bad code fails here, before any database work (item 165).
     policy.allows((), action)
-    for _ in range(ATTEMPTS):
-        try:
-            with factory() as session:
-                roles = roles_of(session, identity.tenant_id, identity.identity_id)
-        except OperationalError, PoolTimeoutError:
-            # A statement past 1 second (QueryCanceled), a lost connection, or
-            # no free connection within 1 second: try once more (item 152).
-            continue
-        return policy.allows(roles, action)
-    raise ClearbuyError(
-        "permission_check_failed",
-        "The permission check could not finish. Try again.",
-        403,
-    )
+    return policy.allows(_read_roles(factory, identity), action)
 
 
 def ensure_allowed(
@@ -85,6 +99,21 @@ def ensure_allowed(
     body and path: 401 (token), then 422 (shape), then 403, then the work.
     """
     if not is_allowed(factory, policy, identity, action):
-        raise ClearbuyError(
-            "permission_denied", "You do not have permission to do this.", 403
-        )
+        raise _denied()
+
+
+def ensure_can_see(
+    factory: sessionmaker[Session],
+    policy: Policy,
+    identity: IdentityContext,
+) -> frozenset[str]:
+    """Return what the person may see; refuse with 403 if nothing (item 176).
+
+    Read routes call this on their first line, in item 172's order, then
+    filter their query by the scopes: a purchase outside them is a 404.
+    """
+    scopes = policy.scopes_of(_read_roles(factory, identity)) & FILTERED_SCOPES
+    if not scopes:
+        # No purchase-seeing scope at all: a refusal about the person (175).
+        raise _denied()
+    return scopes
