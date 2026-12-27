@@ -126,6 +126,28 @@ BROKEN = [
         r"agent_roles\.toml: \[security_review\] this section takes no entries",
         id="entry in an empty section",
     ),
+    pytest.param(
+        _replace("roles.toml", '["all_purchases"]', '["all_invoices"]'),
+        r"roles\.toml: \[procurement\] sees 'all_invoices', which has no filter",
+        id="sees value with no filter",
+    ),
+    pytest.param(
+        _replace(
+            "roles.toml", '["all_purchases"]', '["all_purchases", "all_purchases"]'
+        ),
+        r"roles\.toml: \[procurement\] repeats a sees value",
+        id="repeated sees value",
+    ),
+    pytest.param(
+        _replace("roles.toml", '["all_purchases"]', '"all_purchases"'),
+        r"roles\.toml: \[procurement\] sees must be a list of text",
+        id="sees not a list",
+    ),
+    pytest.param(
+        _replace("roles.toml", 'sees = ["all_purchases"]\n', ""),
+        r"roles\.toml: \[procurement\] is missing fields: sees",
+        id="missing sees",
+    ),
 ]
 
 
@@ -146,6 +168,19 @@ def test_allows_answers_from_the_roles() -> None:
     assert not policy.allows(["requester"], "set_roles")
     # A role no longer in roles.toml grants nothing (item 158).
     assert not policy.allows(["gone_role"], "set_roles")
+
+
+def test_scopes_of_joins_what_the_roles_may_see() -> None:
+    # 5.4's "Can see", as item 173 writes it; a role no longer in roles.toml
+    # sees nothing (item 158).
+    policy = load_policy()
+    assert policy.scopes_of(["requester"]) == {"their_own_requests"}
+    assert policy.scopes_of(["requester", "procurement"]) == {
+        "their_own_requests",
+        "all_purchases",
+    }
+    assert policy.scopes_of(["manager"]) == {"their_teams_requests"}
+    assert policy.scopes_of(["tenant_administrator", "gone_role"]) == frozenset()
 
 
 def test_an_undefined_action_is_a_programming_error() -> None:

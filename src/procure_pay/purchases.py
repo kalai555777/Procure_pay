@@ -1,21 +1,35 @@
-"""POST /v1/purchases: submit a purchase request (L1, the front door)."""
+"""The purchase routes: submit, read one, and search (L1, the front door).
+
+Every route runs in one order: 401 (token), 422 (shape, checked by FastAPI),
+403 (L2's check, called on the route's first line, CF-113 item 172), then the
+work. Submitting needs the "request" action (item 157); reading needs a
+seeing scope, and a purchase outside it is the same 404 as a missing one
+(items 175, 176, L2-R18).
+"""
 
 import functools
 import hashlib
 import json
 import uuid
 from collections.abc import Iterator
-from typing import Annotated
+from datetime import datetime
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, text
+from sqlalchemy import Select, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from procure_pay import db, tracing
 from procure_pay.errors import INTERNAL_ERROR_MESSAGE, ClearbuyError
 from procure_pay.identity.check import IdentityContext, current_identity
+from procure_pay.identity.permissions import (
+    ensure_allowed,
+    ensure_can_see,
+    get_settings_factory,
+)
 from procure_pay.models import Purchase, PurchaseCounter, Task
+from procure_pay.policy import ALL_PURCHASES
 
 # Every /v1 route needs a valid identity context (item 114); FastAPI runs the
 # check once per request even when a route also asks for it.
@@ -28,6 +42,15 @@ NEW_TASK_STATUS = "queued"
 RECORD_PART = "L1"
 RECORD_OPERATION = "purchase_submitted"
 RECORD_OUTCOME = "ok"
+SUBMIT_ACTION = "request"
+# The statuses a search may ask for: only those that exist today. M2-07 adds
+# the rest of 10.2's statuses with their IDs; any other value is 422 (item 180).
+SearchableStatus = Literal["in_progress"]
+
+Identity = Annotated[IdentityContext, Depends(current_identity)]
+SettingsFactory = Annotated[sessionmaker[Session], Depends(get_settings_factory)]
+# The same limit as the column (String(20)), as item 170 did for its paths.
+PurchaseNumber = Annotated[str, Path(min_length=1, max_length=20)]
 
 
 class SubmitPurchase(BaseModel):
@@ -35,6 +58,33 @@ class SubmitPurchase(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     summary: str = Field(min_length=1, max_length=500)
+
+
+class PurchaseSearch(BaseModel):
+    """The search's query: by status and "my own", newest first (item 180)."""
+
+    # Any other query parameter is refused with 422 (item 180).
+    model_config = ConfigDict(extra="forbid")
+    status: SearchableStatus | None = None
+    mine: bool = False
+    limit: int = Field(default=50, ge=1, le=100)
+
+
+class PurchaseReply(BaseModel):
+    """One purchase, as a reader sees it (item 180): never its keys or IDs."""
+
+    purchase_number: str
+    stage: str
+    status: str
+    summary: str
+    requester: str
+    created_at: datetime
+
+
+class SearchReply(BaseModel):
+    """The purchases a search found, newest first."""
+
+    purchases: list[PurchaseReply]
 
 
 class SubmitReply(BaseModel):
@@ -118,11 +168,14 @@ def _reply_for(task: Task) -> SubmitReply:
 @router.post("/purchases", status_code=202)
 def submit_purchase(
     body: SubmitPurchase,
+    request: Request,
     session: Annotated[Session, Depends(get_session)],
-    identity: Annotated[IdentityContext, Depends(current_identity)],
+    identity: Identity,
+    factory: SettingsFactory,
     idempotency_key: Annotated[str | None, Header()] = None,
 ) -> SubmitReply:
     """Save a new purchase and its first task, or return the original for a repeat."""
+    ensure_allowed(factory, request.app.state.policy, identity, SUBMIT_ACTION)
     key = _parse_key(idempotency_key)
     # From the checked token (items 114 and 122): the tenant and who is asking.
     tenant_id = identity.tenant_id
@@ -182,3 +235,65 @@ def submit_purchase(
     _record_submit(session, task)
     session.commit()
     return _reply_for(task)
+
+
+def _visible(identity: IdentityContext, scopes: frozenset[str]) -> Select[Purchase]:
+    # The tenant's purchases this person may see (items 173, 176). The badge
+    # already limits rows to the tenant; the requester filter limits "own".
+    query = select(Purchase).where(Purchase.tenant_id == identity.tenant_id)
+    if ALL_PURCHASES not in scopes:
+        query = query.where(Purchase.requester == identity.identity_id)
+    return query
+
+
+def _reply(purchase: Purchase) -> PurchaseReply:
+    return PurchaseReply(
+        purchase_number=purchase.purchase_number,
+        stage=purchase.stage,
+        status=purchase.status,
+        summary=purchase.request_details["summary"],
+        requester=purchase.requester,
+        created_at=purchase.created_at,
+    )
+
+
+@router.get("/purchases/{purchase_number}")
+def read_purchase(
+    purchase_number: PurchaseNumber,
+    request: Request,
+    session: Annotated[Session, Depends(get_session)],
+    identity: Identity,
+    factory: SettingsFactory,
+) -> PurchaseReply:
+    """Return one purchase the person may see; otherwise 404 (items 175, 176)."""
+    scopes = ensure_can_see(factory, request.app.state.policy, identity)
+    db.set_tenant(session, identity.tenant_id)
+    purchase = session.scalars(
+        _visible(identity, scopes).where(Purchase.purchase_number == purchase_number)
+    ).one_or_none()
+    if purchase is None:
+        # Missing, or not this person's to see: the same answer (L2-R18).
+        raise ClearbuyError("purchase_not_found", "No such purchase.", 404)
+    return _reply(purchase)
+
+
+@router.get("/purchases")
+def search_purchases(
+    search: Annotated[PurchaseSearch, Query()],
+    request: Request,
+    session: Annotated[Session, Depends(get_session)],
+    identity: Identity,
+    factory: SettingsFactory,
+) -> SearchReply:
+    """Search the purchases the person may see, newest first (item 180)."""
+    scopes = ensure_can_see(factory, request.app.state.policy, identity)
+    db.set_tenant(session, identity.tenant_id)
+    query = _visible(identity, scopes)
+    if search.status is not None:
+        query = query.where(Purchase.status == search.status)
+    if search.mine:
+        query = query.where(Purchase.requester == identity.identity_id)
+    query = query.order_by(
+        Purchase.created_at.desc(), Purchase.purchase_number.desc()
+    ).limit(search.limit)
+    return SearchReply(purchases=[_reply(p) for p in session.scalars(query)])

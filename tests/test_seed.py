@@ -5,13 +5,13 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from procure_pay import seed
 from procure_pay.environments import LOCAL_ENVIRONMENTS
-from procure_pay.models import Purchase, PurchaseCounter, Task, Tenant
+from procure_pay.models import Purchase, PurchaseCounter, RoleAssignment, Task, Tenant
 
 type Badge = Callable[[Session, str], None]
 
@@ -70,6 +70,29 @@ def test_seed_twice_adds_nothing_and_keeps_counters(
     assert _ids_named(owner_session, "Test Co.") == [first["Test Co."]]
     owner_session.refresh(counter)
     assert counter.next_number == 3106
+
+
+def test_seed_gives_test_arun_the_requester_role_at_kab_only(
+    owner_session: Session, badge: Badge
+) -> None:
+    # Item 178: test Arun is KAB Company's requester; Test Co. gets no such row.
+    ids = seed.seed(owner_session)
+    held: dict[str, list[tuple[str, str, str]]] = {}
+    for name, tenant_id in ids.items():
+        badge(owner_session, tenant_id)
+        rows = owner_session.scalars(
+            select(RoleAssignment).order_by(RoleAssignment.role)
+        ).all()
+        held[name] = [(row.identity_id, row.role, row.assigned_by) for row in rows]
+    assert held == {
+        "KAB Company": [
+            (seed.SEED_REQUESTER, "requester", seed.SEED_ASSIGNED_BY),
+            (seed.SEED_ADMINISTRATOR, "tenant_administrator", seed.SEED_ASSIGNED_BY),
+        ],
+        "Test Co.": [
+            (seed.SEED_ADMINISTRATOR, "tenant_administrator", seed.SEED_ASSIGNED_BY)
+        ],
+    }
 
 
 def test_seed_refuses_two_tenants_with_the_same_name(

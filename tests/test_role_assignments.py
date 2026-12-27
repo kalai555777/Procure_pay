@@ -72,17 +72,18 @@ def test_the_administrator_assigns_a_role_once_with_its_record(
 ) -> None:
     kab = seeded["KAB Company"]
     headers = _headers(issue_token, kab, administrator)
-    first = _assign(client, headers, arun, "requester")
+    # Manager: test Arun already holds requester from the seed (item 178).
+    first = _assign(client, headers, arun, "manager")
     assert first.status_code == 201
     body = first.json()
     assert (body["tenant_id"], body["identity_id"], body["role"]) == (
         kab,
         arun,
-        "requester",
+        "manager",
     )
     assert body["assigned_by"] == administrator
     # Already held: 200, the same row, nothing changes, no record (item 149).
-    again = _assign(client, headers, arun, "requester")
+    again = _assign(client, headers, arun, "manager")
     assert (again.status_code, again.json()) == (200, body)
     records = _records(connect_as, superuser, migrated_database, kab)
     assert records == [("role_assigned", administrator, "L2", None)]
@@ -101,21 +102,22 @@ def test_the_administrator_removes_a_role_with_its_record(
 ) -> None:
     kab = seeded["KAB Company"]
     headers = _headers(issue_token, kab, administrator)
-    _assign(client, headers, arun, "requester")
-    reply = client.delete(f"{URL}/{arun}/requester", headers=headers)
+    # Manager: test Arun keeps the requester role the seed gave him (178).
+    _assign(client, headers, arun, "manager")
+    reply = client.delete(f"{URL}/{arun}/manager", headers=headers)
     assert (reply.status_code, reply.content) == (204, b"")
     with settings_factory() as session:
         db.set_tenant(session, kab)
         held = session.scalars(
             select(RoleAssignment.role).where(RoleAssignment.identity_id == arun)
         ).all()
-    assert held == []
+    assert held == ["requester"]
     operations = [
         row[0] for row in _records(connect_as, superuser, migrated_database, kab)
     ]
     assert operations == ["role_assigned", "role_removed"]
     # Not held any more: 404 (item 168).
-    again = client.delete(f"{URL}/{arun}/requester", headers=headers)
+    again = client.delete(f"{URL}/{arun}/manager", headers=headers)
     assert _code(again) == (404, "role_assignment_not_found")
 
 
@@ -126,7 +128,7 @@ def test_a_person_without_set_roles_is_refused_on_both_routes(
     administrator: str,
     arun: str,
 ) -> None:
-    # The refused case for each route (item 172): Arun holds no role.
+    # The refused case for each route (item 172): Arun is only a requester.
     headers = _headers(issue_token, seeded["KAB Company"], arun)
     assert _code(_assign(client, headers, arun, ADMIN_ROLE)) == (
         403,

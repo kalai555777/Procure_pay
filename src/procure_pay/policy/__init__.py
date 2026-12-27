@@ -18,7 +18,7 @@ POLICY_FOLDER = Path(__file__).parent
 # The fields each section's entries may hold (items 155, 165); the four empty
 # sections take no entries until their issues define their fields (item 146).
 SECTION_FIELDS: dict[str, frozenset[str]] = {
-    "roles": frozenset({"actions"}),
+    "roles": frozenset({"actions", "sees"}),
     "service_identities": frozenset({"responsible_role", "actions"}),
     "delegations": frozenset({"from_role", "to_role", "max_days"}),
     "task_types": frozenset(),
@@ -26,6 +26,13 @@ SECTION_FIELDS: dict[str, frozenset[str]] = {
     "collections": frozenset(),
     "agent_roles": frozenset(),
 }
+# What a role may see, from 5.4's "Can see" (CF-113 item 173). The list is
+# fixed in code because each value needs its own query filter: a value with
+# no filter would grant nothing, silently. Others join when their things exist.
+THEIR_OWN_REQUESTS = "their_own_requests"
+THEIR_TEAMS_REQUESTS = "their_teams_requests"
+ALL_PURCHASES = "all_purchases"
+SEEING_SCOPES = frozenset({THEIR_OWN_REQUESTS, THEIR_TEAMS_REQUESTS, ALL_PURCHASES})
 # A standing delegation lasts at most 30 days (AD-077); kept in code (item 158).
 MAX_DELEGATION_DAYS = 30
 _ID = re.compile(r"[a-z][a-z0-9_]*")
@@ -61,6 +68,7 @@ class Policy:
     """The checked rulebook, kept in memory for the life of the service."""
 
     roles: Mapping[str, frozenset[str]]
+    sees: Mapping[str, frozenset[str]]
     service_identities: Mapping[str, ServiceIdentity]
     delegations: Mapping[str, Delegation]
 
@@ -80,6 +88,13 @@ class Policy:
         if action not in self.defined_actions():
             raise UnknownActionError(action)
         return any(action in self.roles.get(role, frozenset()) for role in roles)
+
+    def scopes_of(self, roles: Iterable[str]) -> frozenset[str]:
+        """Everything these roles may see, joined (item 176).
+
+        A role no longer in roles.toml sees nothing (item 158).
+        """
+        return frozenset().union(*(self.sees.get(role, frozenset()) for role in roles))
 
 
 def _fail(file: str, entry: str, problem: str) -> PolicyError:
@@ -130,6 +145,18 @@ def _actions(file: str, name: str, value: Any) -> frozenset[str]:
     return frozenset(value)
 
 
+def _sees(name: str, value: Any) -> frozenset[str]:
+    file = "roles.toml"
+    if not isinstance(value, list) or not all(isinstance(s, str) for s in value):
+        raise _fail(file, name, "sees must be a list of text")
+    for scope in value:
+        if scope not in SEEING_SCOPES:
+            raise _fail(file, name, f"sees {scope!r}, which has no filter in code")
+    if len(set(value)) != len(value):
+        raise _fail(file, name, "repeats a sees value")
+    return frozenset(value)
+
+
 def _role(file: str, name: str, value: Any, roles: Mapping[str, Any]) -> str:
     # Checked against roles.toml itself, never a list in code (item 158).
     if not isinstance(value, str) or value not in roles:
@@ -156,6 +183,9 @@ def load_policy(folder: Path = POLICY_FOLDER) -> Policy:
         name: _actions("roles.toml", name, entry["actions"])
         for name, entry in sections["roles"].items()
     }
+    sees = {
+        name: _sees(name, entry["sees"]) for name, entry in sections["roles"].items()
+    }
     file = "service_identities.toml"
     identities = {
         name: ServiceIdentity(
@@ -173,4 +203,9 @@ def load_policy(folder: Path = POLICY_FOLDER) -> Policy:
         )
         for name, entry in sections["delegations"].items()
     }
-    return Policy(roles=roles, service_identities=identities, delegations=delegations)
+    return Policy(
+        roles=roles,
+        sees=sees,
+        service_identities=identities,
+        delegations=delegations,
+    )

@@ -12,8 +12,14 @@ from procure_pay.models import Task
 QUEUED = "queued"
 RUNNING = "running"
 COMPLETED = "completed"
+CANCELLED = "cancelled"
 
-ALLOWED_MOVES = frozenset({(QUEUED, RUNNING), (RUNNING, COMPLETED)})
+# Only a queued task may be cancelled for now (CF-113 item 179): the worker
+# takes only queued tasks, so a cancelled one is never picked. Cancelling a
+# running task comes in M2-10, with takeover (L3-R11).
+ALLOWED_MOVES = frozenset(
+    {(QUEUED, RUNNING), (RUNNING, COMPLETED), (QUEUED, CANCELLED)}
+)
 
 
 class MoveNotAllowedError(Exception):
