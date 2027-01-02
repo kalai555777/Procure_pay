@@ -5,12 +5,14 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     Computed,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     Uuid,
     func,
@@ -180,5 +182,35 @@ class RoleAssignment(Base):
     role: Mapped[str] = mapped_column(String(32), primary_key=True)
     assigned_by: Mapped[str] = mapped_column(String(64))
     assigned_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class ReplyChunk(Base):
+    """One numbered chunk of a task's reply, such as CB-3105-T01's first.
+
+    Written only through replies.py (L4), after P1's check point; read by the
+    stream in streams.py (L1). Numbered per task from 1, never restarting
+    (items 188, 192).
+    """
+
+    __tablename__ = "reply_chunks"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "task_id"],
+            ["tasks.tasks.tenant_id", "tasks.tasks.task_id"],
+            ondelete="RESTRICT",
+        ),
+        {"schema": "tasks"},
+    )
+
+    tenant_id: Mapped[str] = mapped_column(
+        String(12), ForeignKey(TENANT_FK, ondelete="RESTRICT"), primary_key=True
+    )
+    task_id: Mapped[str] = mapped_column(String(24), primary_key=True)
+    number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    text: Mapped[str] = mapped_column(Text)
+    is_last: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

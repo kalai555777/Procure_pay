@@ -27,9 +27,11 @@ EXPECTED_TABLES = {
     "tasks.claims",
     "tasks.purchase_counters",
     "tasks.purchases",
+    # job 11 (the reply chunks table)
+    "tasks.reply_chunks",
     "tasks.tasks",
 }
-HEAD = "6a947c39c682"
+HEAD = "eee5813a7a15"
 
 
 def _clearbuy_tables() -> set[str]:

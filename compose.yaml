@@ -17,6 +17,8 @@ x-app-environment: &app-environment
   APP_ENV: "local"
   LANGSMITH_TRACING_V2: "false"
   LANGSMITH_TRACING: "false"
+  # Open streams per api process (M2-05, item 197); the load test sets it.
+  STREAM_CAP: "20"
 
 services:
   db:

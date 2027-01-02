@@ -1,4 +1,4 @@
-"""Tests for the worker: one pass, the renewal thread, the loop and SIGTERM."""
+"""Tests for the worker: one pass, the renewal thread, the loop, SIGTERM, its wiring."""
 
 import signal
 import threading
@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
-from procure_pay import db, worker
+from procure_pay import db, graph, worker
 from procure_pay.models import Claim, Task
 from procure_pay.task_updates import COMPLETED, RUNNING
 
@@ -138,3 +138,27 @@ def test_run_counts_the_tasks_it_handles() -> None:
 def test_main_stops_cleanly_on_sigterm() -> None:
     threading.Timer(0.5, signal.raise_signal, args=(signal.SIGTERM,)).start()
     worker.main()
+
+
+def test_the_workers_own_wiring_writes_the_stub_reply(
+    session: Session, queued_task: Task
+) -> None:
+    # Item 204's pin: make_work() hands the graph the session factory, so one
+    # real pass leaves the stub's two chunks; without it there would be none.
+    engine = db.create_app_engine(db.load_settings())
+    pool = db.create_checkpoint_pool(db.load_settings())
+    pool.open(wait=True, timeout=10)
+    try:
+        assert worker.make_work(engine, pool)() is True
+    finally:
+        pool.close()
+        engine.dispose()
+    rows = session.execute(
+        text("SELECT number, text, is_last FROM tasks.reply_chunks ORDER BY number")
+    ).all()
+    assert [tuple(row) for row in rows] == [
+        (1, graph.STUB_REPLY[0], False),
+        (2, graph.STUB_REPLY[1], True),
+    ]
+    session.refresh(queued_task)
+    assert queued_task.status == COMPLETED
