@@ -13,6 +13,10 @@ import threading
 from collections.abc import Callable
 from types import FrameType
 
+from psycopg import Connection
+from psycopg.rows import DictRow
+from psycopg_pool import ConnectionPool
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -120,6 +124,22 @@ def run(
     return handled
 
 
+def make_work(
+    engine: Engine, pool: ConnectionPool[Connection[DictRow]]
+) -> Callable[[], bool]:
+    """Wire one worker pass: the app's sessions, the graph, and its reply writer.
+
+    The same session factory goes to the graph, so the stub's reply is written
+    (item 204); a test runs this to pin it.
+    """
+    session_factory = db.create_session_factory(engine)
+    # No graph is built here: each task gets its own connection and tenant.
+    run_graph = functools.partial(
+        run_task_for_tenant, pool, session_factory=session_factory
+    )
+    return functools.partial(work_once, session_factory, run_graph, worker_identity())
+
+
 def main() -> None:
     """Start the worker and stop it cleanly on SIGTERM or SIGINT."""
     logging.basicConfig(
@@ -145,12 +165,7 @@ def main() -> None:
     )
     pool.open(wait=True, timeout=30)
     try:
-        # No graph is built here: each task gets its own connection and tenant.
-        run_graph = functools.partial(run_task_for_tenant, pool)
-        work = functools.partial(
-            work_once, db.create_session_factory(engine), run_graph, worker_identity()
-        )
-        run(stop, work)
+        run(stop, make_work(engine, pool))
     finally:
         pool.close()
         settings_engine.dispose()
